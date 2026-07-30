@@ -1346,8 +1346,39 @@ def run_tray(cfg):
             time.sleep(0.12 if animate else 0.5)
 
     def _watch():
-        watch(cfg, notify=report, stop=lambda: state["stop"])
-
+        # [WATCH_SUPERVISOR] This thread had NO guard. sample() reads nvidia-smi,
+        # psutil and WMI - any of which can throw after a driver reset or a
+        # Windows update - and ONE throw unwound the entire `while not stop()`
+        # loop, ending the thread while _animate kept drawing a healthy green
+        # icon over a dead monitor. That is exactly what happened on 2026-07-28
+        # at 23:29:09, the second Windows Update restarted the machine: TWO DAYS
+        # of no readings with the tray insisting everything was fine.
+        #
+        # Running-but-mute is worse than crashed. A crashed watchdog is obvious;
+        # a green icon over nothing makes you stop checking.
+        #
+        # So: catch everything, SAY SO through the channel Sentinel already
+        # reports through, and RESTART the watch. An unexpected clean return
+        # counts as a fault too - watch() should only ever end via stop().
+        _back = 15
+        while not state["stop"]:
+            try:
+                watch(cfg, notify=report, stop=lambda: state["stop"])
+                __ORIGINAL_CALL__
+                if state["stop"]:
+                    return                     # asked to stop: clean exit
+                report("\u26a0\ufe0f Sentinel: the watch ended on its own \u2014 restarting it.")
+            except Exception as _e:
+                try:
+                    report(f"\u26a0\ufe0f Sentinel: the watch stopped ({type(_e).__name__}: "
+                           f"{str(_e)[:120]}) \u2014 restarting in {_back}s.")
+                except Exception:
+                    pass
+            for _ in range(_back):             # stays responsive to stop()
+                if state["stop"]:
+                    return
+                time.sleep(1)
+            _back = min(_back * 2, 120)        # back off, but never give up
     threading.Thread(target=_watch, daemon=True).start()
     threading.Thread(target=_animate, daemon=True).start()
     icon.run()                            # must own the main thread on Windows
