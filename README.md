@@ -1,75 +1,63 @@
 # Lkey Sentinel
 
-A small, free, open-source Windows tray tool that watches your PC's vitals while
-you game — CPU/GPU temperature, system RAM, and VRAM — and warns you **before** a
-freeze, so you have time to save and act. It can also politely free browser
-memory, take a screenshot from the tray, and (optionally) send alerts to your
-phone via Telegram.
+**A free guard for your Windows PC. It watches for trouble and tells you before your computer freezes or crashes.**
 
-No accounts. No ads. Nothing leaves your machine unless you explicitly
-configure Telegram.
+Made for heavy work and play: **gaming, AI work, video, 3D** and any long job where losing your progress hurts. Sentinel helps keep you safe and keeps your work going.
 
-## What it actually does
+Sentinel sits quietly by your clock. When your PC gets too hot or runs low on memory, it warns you so you have time to save your work or your game. It never sends your information anywhere unless you turn on Telegram or another add-on yourself.
 
-- **Early warnings.** Polls temperatures, RAM, and VRAM against thresholds and
-  raises a Windows notification when one is crossed. Sustained conditions
-  (long gaming sessions) warn once — not every few seconds.
-- **Free memory (safe).** Closes *spare background* browser renderer
-  processes to reclaim RAM. It never force-kills your browser, your active
-  tabs, or your game. Gains are deliberately modest — safety first.
-- **Screenshot from the tray.** Captures all screens, saves to
-  `Pictures/Lkey_Screenshots` as `screenshot_YYYYMMDD_HHMMSS.png`, and opens
-  File Explorer with the new file already selected. If Telegram is
-  configured, the photo is also sent to your chat.
-- **Open captures folder.** One click to where your screenshots live.
-- **Safety note.** Your first capture drops `_SAFETY_NOTE.txt` into the
-  folder: screenshots capture *everything* on screen — passwords, keys,
-  private messages — so review before sharing, crop what's sensitive, and
-  treat any leaked secret as exposed.
-- **Crash fix helper.** Recognizes some known crash patterns (OneDrive,
-  Copilot) and writes **reviewable** fix scripts. It never runs them — you
-  read, then you run, and Windows' own UAC prompt gates anything elevated.
-- **Black box.** Recent samples and events are kept in
-  `app/data/sentinel_blackbox.log`; plain-English crash notes in
-  `app/data/sentinel_crashes.log`.
-- **Self-updater.** Pull-based and version-gated: "Check for updates"
-  downloads the newer version to a temp file, verifies it compiles, backs up
-  your current copy, and **stages the update for the next start** — quit and
-  relaunch to apply. It never swaps the running file mid-run and never
-  downgrades.
+- **Free.** No account, no ads.
+- **Private.** Nothing leaves your PC unless you turn on Telegram or another add-on yourself.
+- **Safe.** It watches and warns. It does not close your games or change your settings by itself.
 
-## Quick start
+---
 
-1. Install **Python 3.12 (64-bit)** from python.org. On a fresh Windows,
-   first disable the Microsoft Store "python" aliases (Settings → Apps →
-   Advanced app settings → App execution aliases) — `INSTALL.bat` checks for
-   this decoy and will tell you.
-2. Download or clone this folder and run `INSTALL.bat` once — it installs
-   the few required packages.
-3. Run `START_SENTINEL.bat`. A tray icon appears near your clock.
+## What it does for you
 
-## Tray menu
+| Sentinel... | What that means for you |
+|---|---|
+| **Warns you early** | If your PC gets too hot, or your memory (RAM or graphics memory) is almost full, a message pops up so you can save first. During a long game it warns you once, not over and over. |
+| **Frees up memory safely** | One click closes extra browser pieces running in the background. It never closes your game, your open tabs or your browser. |
+| **Takes a screenshot** | One click saves a picture of your screen to `Pictures\Lkey_Screenshots` and opens the folder for you. |
+| **Keeps a "black box"** | Like an airplane's flight recorder, it writes down what your PC was doing just before a problem, so the cause is easier to find. |
+| **Helps with some known crashes** | For a few known problems (OneDrive, Copilot) it writes a fix you can read first. **It never runs a fix on its own.** You decide. |
+| **Updates itself carefully** | "Check for updates" gets the new version, checks it, keeps a backup of your old one, and only switches over the next time you start it. |
+| **Texts your phone (optional)** | If you want, alerts and screenshots can go to your phone through Telegram. Off unless you set it up. |
 
-Status line (latest event) · Check for updates · 📸 Screenshot ·
-Open captures folder · Free memory (safe) · Quit
+> **Screenshots show everything on your screen**, including passwords and private messages. Look before you share one. Sentinel puts a short reminder note in the screenshot folder the first time.
 
-## Optional Telegram (`.env`)
+---
 
-Create a file named `.env` next to the script. Entirely optional — the tool
-works normally without it.
+## How to start (about 5 minutes)
+
+1. **Get Python.** Download Python (3.10 or newer, 64-bit) from [python.org](https://www.python.org/downloads/windows/) and install it.
+   *Tip:* new Windows PCs have a fake "python" shortcut from the Microsoft Store. Turn it off in **Settings → Apps → Advanced app settings → App execution aliases**. If you forget, `INSTALL.bat` will tell you.
+2. **Get Sentinel.** On this page, click the green **Code** button, then **Download ZIP**. Unzip it anywhere.
+3. **Install.** Double-click **`INSTALL.bat`** once. It adds the few small parts Sentinel needs.
+4. **Start.** Double-click **`START_SENTINEL.bat`**. The Sentinel icon appears by your clock. That's it.
+
+**The menu** (right-click the Sentinel icon): what's happening now · Check for updates · Screenshot · Open screenshot folder · Free memory (safe) · Quit
+
+---
+
+## Phone alerts (optional)
+
+Make a text file named `.env` in the Sentinel folder with these lines:
 
 ```ini
 TELEGRAM_BOT_TOKEN=your_bot_token
-TELEGRAM_CHAT_ID=your_numeric_chat_id
-SENTINEL_MACHINE_NAME=GamingRig   # optional label so alerts say which PC
+TELEGRAM_CHAT_ID=your_chat_number
+SENTINEL_MACHINE_NAME=GamingPC   # optional: a name so you know which PC sent it
 ```
 
-With both keys set, warnings text your phone and tray screenshots arrive as
-photos. Without them, everything stays local — silently, by design.
+With both filled in, warnings and screenshots come to your phone. Without them, everything stays on your PC.
+**Keep `.env` private.** Never share it or upload it anywhere.
 
-## Thresholds (`app/data/sentinel.json`)
+---
 
-Created on first run with these defaults; edit the file and restart to tune:
+## Changing when it warns you
+
+The first time it runs, Sentinel makes `app\data\sentinel.json`. Change the numbers, then restart Sentinel:
 
 ```json
 {
@@ -82,15 +70,48 @@ Created on first run with these defaults; edit the file and restart to tune:
 }
 ```
 
-## Honest limitations
+- `poll_seconds`: how often it checks, in seconds
+- `gpu_temp_warn` / `cpu_temp_warn`: the temperature (°C) that triggers a warning
+- `ram_percent_warn` / `vram_percent_warn`: how full memory can get (%) before it warns
 
-- **Not an overclocking or fan-control tool.** It monitors and warns; it
-  cannot change fan speeds, undervolt, or stop thermal throttling.
-- **Sensor compatibility varies.** Some boards and GPUs need vendor drivers
-  or admin rights before Windows exposes accurate temperatures.
-- **No guarantee against crashes.** Warnings buy you time to save and act;
-  they cannot prevent driver timeouts, software bugs, or hardware faults.
+---
+
+## What it can't do (being honest)
+
+- **It can't stop every crash.** It gives you time to act. It can't fix bad drivers, buggy software or broken hardware.
+- **It doesn't control fans or speed.** No overclocking, no fan control.
+- **Some PCs hide temperatures.** A few computers need the maker's drivers, or admin rights, before Windows shows the temperature.
+- **Linux gets the watcher, not the extras (yet).** See "Works on" below.
+
+---
+
+## Works on
+
+| System | What works | Tested |
+|---|---|---|
+| **Windows** | Everything: tray icon, warnings, screenshots, free memory, crash helper, updates | Yes, on our own Windows PCs |
+| **Linux** | The watcher: it checks your PC, warns in the terminal and keeps the readings log. Start it with `python3 lkey_sentinel.py` (or `--once` for one quick check). The tray icon, screenshots, free memory and the install files are Windows-only for now. | Yes: Linux 6.18, Python 3.13, Dec 9 2026 (one check and a live watch both ran clean) |
+| **Mac and others** | Not tested yet | Coming |
+
+We only list a system as working after we've tested it. More are on the way.
+
+---
+
+## Coming next (being tested now)
+
+These are in testing and are **not in this download yet**:
+
+- **Learns your PC's normal**, so it only warns when something is really wrong, with fewer false alarms
+- **Restarts itself** if it ever stops or freezes
+- **Signed updates**: every update is checked against our signature before it installs, so nobody can slip in a fake one
+- **A self-check** you can run any time to make sure Sentinel is healthy
+
+---
+
+## Made by
+
+[Rouxster Enterprise](https://github.com/Rouxster-Enterprise), Sparwood, BC, Canada. Part of the Lkey project.
 
 ## License
 
-MIT. Free to inspect, modify, and build on.
+MIT: free to use, read, change and share. See [LICENSE](LICENSE).
