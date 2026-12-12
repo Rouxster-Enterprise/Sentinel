@@ -114,4 +114,4 @@ These are in testing and are **not in this download yet**:
 
 ## License
 
-MIT: free to use, read, change and share. See [LICENSE](LICENSE).
+AGPL-3.0: free to use, read, change and share. If you change Sentinel and share it or run it as a service, you must publish your changes under the same licence. Versions before Dec 12 2026 were MIT. Want to use it on other terms? Ask Rouxster Enterprise. See [LICENSE](LICENSE).
