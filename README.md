@@ -115,6 +115,16 @@ One button in the Panel reads three things that normally take an expert, and say
 - Programs that start with Windows: what each one is, which are safe to turn off, duplicates, and how to undo.
 - Crashes and freezes in the last 7 days: which programs, how often, and sudden power-offs.
 
+## Settings and repairs (1.12)
+
+Press **Settings & repairs** on the Panel. Every choice is one click, no files to edit:
+
+- **Looks:** Pretty, Balanced or Lite (Lite uses the least power).
+- **Updates:** signed automatic updates on or off.
+- **Alerts:** Calm, Normal or Watchful.
+- **Start Sentinel when I log in:** Sentinel keeps exactly one start-up entry itself, so it never starts twice.
+- **Repair tools:** make a restore point, repair Windows files (SFC), repair the Windows image (DISM). Each one explains itself first, Windows asks you Yes, and the work runs in a window you can watch.
+
 ## Auto update
 
 From v1.10.2 Sentinel checks for a newer version by itself, about 90 seconds after it starts and then once a day. It only accepts a release signed with the Rouxster Enterprise release key (sentinel_release_key.pub): the signature, every file's fingerprint and size are checked, older versions are refused, and the update is put in place the next time Sentinel starts with the old files kept as a backup. Offline is fine. To turn it off or back on, right-click the Sentinel icon and click "Auto updates" (a tick means on), or press "Auto updates on/off" in the Panel. No files to edit.

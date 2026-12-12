@@ -169,7 +169,8 @@ DEFAULTS = {
     "slow_perf_pct": 85,        # ... while running under this % of rated speed ...
     "slow_load_samples": 12,    # ... for 60 s = amber "slowing under load"
     # [1.10 AUTO UPDATE] change both with one click: tray "Auto updates" tick or the Panel button
-    "auto_update": True,        # check for a newer SIGNED Sentinel by itself
+    "auto_update": True,
+    "start_with_windows": True, # [1.12 ONE START] Sentinel owns exactly one login entry        # check for a newer SIGNED Sentinel by itself
     "auto_update_hours": 24,    # how often the automatic check runs
 }
 
@@ -1474,6 +1475,12 @@ def _open_panel(state, cfg, actions):
                     try:
                         if not state.get("panel_alive"):
                             return
+                        _call = state.pop("panel_call", None)   # [1.12] run queued windows on THIS Tk thread
+                        if _call:
+                            try:
+                                _call()
+                            except Exception as _ce:
+                                _BEACON["last"] = f"Could not open that window: {_ce}"
                         if state.pop("panel_lift", False):
                             root.deiconify()
                             root.lift()
@@ -1923,6 +1930,280 @@ def explain_my_pc():
 
 
 
+# ---------------------------------------------------------------
+# [1.12 SETTINGS + REPAIRS] one window, every choice one click, every repair explained first.
+# ---------------------------------------------------------------
+LOOKS = {   # name -> settings it sets (the Looks switch; "Auto" comes with the 1.14 focus mode)
+    "Pretty":   {"panel_mode": "glass", "beacon_animate": True},
+    "Balanced": {"panel_mode": "dark",  "beacon_animate": True},
+    "Lite":     {"panel_mode": "dark",  "beacon_animate": False},
+}
+SENSITIVITY = {   # name -> alert thresholds
+    "Calm":      {"gpu_temp_warn": 88, "cpu_temp_warn": 95, "ram_percent_warn": 95, "vram_percent_warn": 97},
+    "Normal":    {"gpu_temp_warn": 83, "cpu_temp_warn": 90, "ram_percent_warn": 92, "vram_percent_warn": 94},
+    "Watchful":  {"gpu_temp_warn": 78, "cpu_temp_warn": 85, "ram_percent_warn": 88, "vram_percent_warn": 90},
+}
+
+
+def apply_choice(cfg, table, name, key):
+    """Save one Looks/Sensitivity choice and every setting it implies. Returns the dict applied."""
+    vals = dict(table[name])
+    for k, v in vals.items():
+        save_setting(cfg, k, v)
+    save_setting(cfg, key, name)
+    return vals
+
+
+def current_choice(cfg, table, key, default):
+    n = cfg.get(key)
+    return n if n in table else default
+
+
+def startup_duplicate(items, appdata="", programdata=""):
+    """[1.12] Read Windows' own startup list (Win32_StartupCommand: Name, Command, Location). If
+    Sentinel is listed 2+ times, return the ONE entry to set aside, easiest first:
+    a shortcut in the user's Startup folder, then the user's Run key, then the all-users places
+    (those need Windows to ask Yes). Returns dict(kind, name, path, location) or None."""
+    sent = [i for i in (items or []) if "sentinel" in (str(i.get("Name", "")) + str(i.get("Command", ""))).lower()]
+    if len(sent) < 2:
+        return None
+    sub = ("Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+    def kind(it):
+        loc = str(it.get("Location", "")).lower()
+        if loc == "startup":
+            return 0, "folder", str(Path(appdata, *sub, str(it.get("Name", ""))))
+        if loc.startswith("hku") or loc.startswith("hkcu"):
+            return 1, "user_run", ""
+        if loc == "common startup":
+            return 2, "admin_file", str(Path(programdata, *sub, str(it.get("Name", ""))))
+        if loc.startswith("hklm"):
+            return 3, "admin_run", ""
+        return 9, "unknown", ""
+    ranked = sorted((kind(i) + (i,) for i in sent), key=lambda t: t[0])
+    rank, k, path, it = ranked[0]
+    if k == "unknown":
+        return None
+    return {"kind": k, "name": str(it.get("Name", "")), "path": path, "location": str(it.get("Location", ""))}
+
+
+def fix_startup_duplicate(dup, backup_dir):
+    """Set aside one duplicate start entry, keeping a backup. Returns a plain-words result."""
+    backup_dir = Path(backup_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if dup["kind"] == "folder":
+        import shutil as _sh
+        _sh.move(dup["path"], str(backup_dir / Path(dup["path"]).name))
+        return "Fixed: Sentinel now starts once. (Undo: move the shortcut back from app\\data\\startup_backup.)"
+    if dup["kind"] == "user_run":
+        import winreg
+        key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            val, _t = winreg.QueryValueEx(k, dup["name"])
+            (backup_dir / "run_entry.txt").write_text(f"{dup['name']}\n{val}\n", encoding="utf-8")
+            winreg.DeleteValue(k, dup["name"])
+        return "Fixed: Sentinel now starts once. (The removed entry is saved in app\\data\\startup_backup\\run_entry.txt.)"
+    if dup["kind"] == "admin_file":
+        b = str(backup_dir).replace("'", "''")
+        _launch_admin_window(f"Move-Item -LiteralPath '{dup['path']}' -Destination '{b}'; Write-Host 'Done: Sentinel now starts once.'")
+        return "Windows will ask you Yes; then Sentinel starts once."
+    if dup["kind"] == "admin_run":
+        n = dup["name"].replace("'", "''")
+        _launch_admin_window("$k='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'; "
+                             f"(Get-ItemProperty $k).'{n}' | Out-File -FilePath '{str(backup_dir)}\\run_entry_all_users.txt'; "
+                             f"Remove-ItemProperty -Path $k -Name '{n}'; Write-Host 'Done: Sentinel now starts once.'")
+        return "Windows will ask you Yes; then Sentinel starts once."
+    return "Could not tell which entry to remove; nothing changed."
+
+
+REPAIRS = [   # (button, what it does in plain words, the command run in an admin window the user can watch)
+    ("Make a restore point",
+     "Saves a snapshot of Windows settings so you can roll back if anything goes wrong later. Safe; takes a minute. "
+     "Windows allows one per day. If System Restore is off for drive C, this turns it on first.",
+     "Enable-ComputerRestore -Drive ($env:SystemDrive + '\\'); Checkpoint-Computer -Description 'Sentinel restore point' -RestorePointType MODIFY_SETTINGS; "
+     "Write-Host 'Done. Restore points: Start > type Create a restore point > System Restore.'"),
+    ("Repair Windows files (SFC)",
+     "Checks every Windows system file and replaces broken ones from Windows' own copies. Safe; 5 to 20 minutes. "
+     "Make a restore point first.",
+     "sfc /scannow"),
+    ("Repair the Windows image (DISM)",
+     "Fixes the store SFC repairs from, using Windows Update. Use it when SFC says it could not fix everything. "
+     "Safe; 10 to 30 minutes; needs internet.",
+     "DISM /Online /Cleanup-Image /RestoreHealth"),
+]
+
+
+def _launch_admin_window(ps_cmd):
+    """Open a visible PowerShell window as admin (Windows asks the user Yes/No) that stays open."""
+    import subprocess as _sp
+    inner = ps_cmd.replace("'", "''")
+    _sp.Popen([_sys_exe("WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command",
+               f"Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-Command','{inner}'"],
+              creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+
+
+def _settings_window(cfg, report):
+    """Runs on the Panel's own Tk thread (via state['panel_call'])."""
+    import tkinter as tk
+    from tkinter import messagebox
+    w = tk.Toplevel()
+    w.title("Sentinel settings")
+    w.attributes("-topmost", True)
+    w.resizable(False, False)
+    BG, FG, DIM = "#121417", "#d7dde2", "#8b949e"
+    w.configure(bg=BG)
+    def head(t):
+        tk.Label(w, text=t, bg=BG, fg=FG, font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", padx=14, pady=(10, 2))
+    def note(t):
+        tk.Label(w, text=t, bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=360).pack(fill="x", padx=14)
+
+    head("Looks")
+    lv = tk.StringVar(value=current_choice(cfg, LOOKS, "looks", "Balanced"))
+    fr = tk.Frame(w, bg=BG); fr.pack(fill="x", padx=14)
+    def set_looks():
+        apply_choice(cfg, LOOKS, lv.get(), "looks")
+        report(f"Looks: {lv.get()} (the Panel redraws next time it opens)")
+    for n in LOOKS:
+        tk.Radiobutton(fr, text=n, value=n, variable=lv, command=set_looks, bg=BG, fg=FG, selectcolor=BG,
+                       activebackground=BG, activeforeground=FG).pack(side="left")
+    note("Pretty = glass + animation. Balanced = dark + animation. Lite = no animation, least power.")
+
+    head("Updates")
+    av = tk.BooleanVar(value=bool(cfg.get("auto_update", True)))
+    def set_auto():
+        save_setting(cfg, "auto_update", bool(av.get()))
+        report("Automatic updates " + ("ON" if av.get() else "OFF"))
+    tk.Checkbutton(w, text="Update Sentinel automatically (signed updates only)", variable=av, command=set_auto,
+                   bg=BG, fg=FG, selectcolor=BG, activebackground=BG, activeforeground=FG).pack(anchor="w", padx=14)
+
+    head("Alerts")
+    sv = tk.StringVar(value=current_choice(cfg, SENSITIVITY, "sensitivity", "Normal"))
+    fr2 = tk.Frame(w, bg=BG); fr2.pack(fill="x", padx=14)
+    def set_sens():
+        v = apply_choice(cfg, SENSITIVITY, sv.get(), "sensitivity")
+        report(f"Alerts: {sv.get()} (GPU warns at {v['gpu_temp_warn']} C, CPU at {v['cpu_temp_warn']} C)")
+    for n in SENSITIVITY:
+        tk.Radiobutton(fr2, text=n, value=n, variable=sv, command=set_sens, bg=BG, fg=FG, selectcolor=BG,
+                       activebackground=BG, activeforeground=FG).pack(side="left")
+    note("Calm = fewer alerts. Watchful = warns earlier, before things get hot or full.")
+
+    head("Start with Windows")
+    swv = tk.BooleanVar(value=bool(cfg.get("start_with_windows", True)))
+    def set_sw():
+        save_setting(cfg, "start_with_windows", bool(swv.get()))
+        try:
+            ensure_one_start(cfg)
+        except Exception as e:
+            report(f"Could not change start-up: {e}")
+            return
+        report("Sentinel starts when you log in" if swv.get() else "Sentinel no longer starts at login")
+    tk.Checkbutton(w, text="Start Sentinel when I log in", variable=swv, command=set_sw,
+                   bg=BG, fg=FG, selectcolor=BG, activebackground=BG, activeforeground=FG).pack(anchor="w", padx=14)
+    note("Sentinel keeps exactly one start-up entry itself, so it never starts twice.")
+
+    head("Repair tools")
+    note("Each one explains itself first. Windows then asks you Yes before anything changes, "
+         "and the work runs in a window you can watch.")
+    for title, why, cmd in REPAIRS:
+        def go(t=title, y=why, c=cmd):
+            if messagebox.askyesno(t, y + "\n\nStart it now?", parent=w):
+                try:
+                    _launch_admin_window(c)
+                    report(f"{t}: started in its own window (Windows asked you first).")
+                except Exception as e:
+                    report(f"{t}: could not start ({e})")
+        tk.Button(w, text=title, command=go, bg="#1b2026", fg=FG, relief="flat", anchor="w"
+                  ).pack(fill="x", padx=14, pady=2)
+    tk.Button(w, text="Close", command=w.destroy, bg="#232a31", fg=FG, relief="flat").pack(pady=(10, 12))
+
+
+
+# [1.12 ONE START] Sentinel owns its own login entry, so it can never be set up twice.
+RUN_NAME = "Lkey Sentinel"
+
+
+def plan_one_start(want, hkcu_run, hklm_run, startup_files, cmd):
+    """Pure plan. hkcu_run/hklm_run: {name: command}; startup_files: names in the user's Startup
+    folder. Returns a list of steps: ("set_run", name, cmd) / ("del_run", name) / ("move_lnk", file).
+    Rule: exactly one way in. All-users entries (HKLM) can't be changed without Windows' Yes, so
+    when one exists it counts as the one, and Sentinel adds nothing of its own."""
+    is_s = lambda t: "sentinel" in str(t).lower()
+    steps = []
+    lm = [n for n, v in hklm_run.items() if is_s(n) or is_s(v)]
+    cu = [n for n, v in hkcu_run.items() if is_s(n) or is_s(v)]
+    lnks = [f for f in startup_files if is_s(f)]
+    for f in lnks:                                   # shortcuts are never the kept one
+        steps.append(("move_lnk", f))
+    keep_cu = want and not lm
+    for n in cu:
+        if not (keep_cu and n == RUN_NAME):
+            steps.append(("del_run", n))
+    if keep_cu and hkcu_run.get(RUN_NAME) != cmd:
+        steps.append(("set_run", RUN_NAME, cmd))
+    return steps
+
+
+def _is_installed_copy():
+    """Only the installed kit manages login (a test or release folder copy never touches it)."""
+    here = Path(__file__).resolve().parent
+    return (here / "INSTALL.bat").exists() and here.name != "_try"
+
+
+def ensure_one_start(cfg, log=None):
+    """Make login match the setting: one entry when on, none of Sentinel's when off. Backups kept."""
+    if os.name != "nt" or not _is_installed_copy():
+        return []
+    import winreg
+    key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    def read(root):
+        out = {}
+        try:
+            with winreg.OpenKey(root, key) as k:
+                i = 0
+                while True:
+                    try:
+                        n, v, _ = winreg.EnumValue(k, i)
+                    except OSError:
+                        break
+                    out[n] = str(v)
+                    i += 1
+        except OSError:
+            pass
+        return out
+    sdir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    try:
+        files = [f.name for f in sdir.iterdir() if f.is_file()]
+    except Exception:
+        files = []
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    cmd = f'"{pyw if pyw.exists() else exe}" "{Path(__file__).resolve()}" --tray'
+    cu = read(winreg.HKEY_CURRENT_USER)
+    steps = plan_one_start(bool(cfg.get("start_with_windows", True)), cu,
+                           read(winreg.HKEY_LOCAL_MACHINE), files, cmd)
+    bk = CFG.parent / "startup_backup"
+    done = []
+    for st in steps:
+        try:
+            bk.mkdir(parents=True, exist_ok=True)
+            if st[0] == "move_lnk":
+                import shutil as _sh
+                _sh.move(str(sdir / st[1]), str(bk / st[1]))
+            elif st[0] == "del_run":
+                with open(bk / "run_entries.txt", "a", encoding="utf-8") as fh:
+                    fh.write(f"{st[1]}\t{cu.get(st[1], '')}\n")
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, st[1])
+            elif st[0] == "set_run":
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.SetValueEx(k, st[1], 0, winreg.REG_SZ, st[2])
+            done.append(st[0] + ":" + st[1])
+        except Exception as e:
+            done.append(f"{st[0]}:{st[1]} failed ({e})")
+    if done:
+        life_log("one_start", steps=";".join(done))
+    return done
+
+
 def _diagnose(cfg=None):
     """Return (headline, [lines]) — what is wrong, in plain words, with a
     cure attached to every finding. Observes only; never acts."""
@@ -2107,6 +2388,11 @@ def run_tray(cfg):
                 report(f"Free memory failed: {_e}")
         threading.Thread(target=_do, daemon=True).start()
 
+    def act_settings():                    # [1.12 SETTINGS] opens on the Panel's own thread
+        state["panel_call"] = lambda: _settings_window(cfg, report)
+        _open_panel(state, cfg, actions)
+        report("\u2699 opening Settings\u2026")
+
     def act_explain():                     # [1.11 EXPLAIN MY PC]
         def _do():
             try:
@@ -2116,8 +2402,12 @@ def run_tray(cfg):
                 report(" | ".join(heads)[:900])
                 print("\n" + _t + "\n")
                 try:
-                    (CFG.parent / "explain_my_pc.txt").write_text(_t, encoding="utf-8")
-                except OSError:
+                    _f = CFG.parent / "explain_my_pc.txt"
+                    _f.parent.mkdir(parents=True, exist_ok=True)
+                    _f.write_text("SENTINEL - EXPLAIN MY PC  (" + datetime.now().strftime("%Y-%m-%d %H:%M")
+                                  + ")\nRead-only: nothing on this PC was changed.\n\n" + _t, encoding="utf-8")
+                    os.startfile(str(_f))          # [1.11.1] open the full cards in a window to read
+                except (OSError, AttributeError):
                     pass
             except Exception as _e:
                 report(f"Explain failed: {_e}")
@@ -2154,6 +2444,7 @@ def run_tray(cfg):
     actions = {
         "\U0001fa7a What's wrong?": act_doctor,
         "\U0001f50e Explain my PC": act_explain,
+        "\u2699 Settings & repairs": act_settings,
         "\U0001f4f8 Screenshot": act_screenshot,
         "Open captures": act_open_caps,
         "Free memory (safe)": act_free_mem,
@@ -2290,6 +2581,10 @@ def main():
     install_crash_hooks()              # [1.9.5 I22]
     life_log("start", argv=" ".join(sys.argv[1:]), python=sys.version.split()[0], exe=sys.executable)
     start_hang_guard()                 # [1.9.5 HANG GUARD]
+    try:
+        ensure_one_start(cfg)          # [1.12 ONE START] never set up twice, for anyone
+    except Exception as e:
+        life_log("one_start_failed", err=str(e)[:120])
     _threading.Thread(target=_auto_update_loop, args=(cfg,), daemon=True).start()   # [1.10 AUTO UPDATE]
     if "--tray" in sys.argv:
         try:
@@ -2731,6 +3026,50 @@ def selftest():
                                            {"Title": "9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2", "Date": "2026-12-11 20:10", "ResultCode": 2}]})
     pole("61 [1.11] updates card: monthly update and Store app updates named; local time shown as given",
          "monthly Windows update" in ls6[0] and "2026-12-12 04:03" in ls6[0] and "Store app" in ls6[1], ls6)
+    keep_cfg2, tmp7 = CFG, Path(tempfile.mkdtemp(prefix="sent112_"))
+    try:
+        CFG = tmp7 / "app" / "data" / "sentinel.json"
+        c7 = {}
+        v = apply_choice(c7, LOOKS, "Lite", "looks")
+        d7 = json.loads(CFG.read_text(encoding="utf-8"))
+        pole("62 [1.12] Looks Lite saves no-animation + dark and remembers the choice",
+             d7.get("beacon_animate") is False and d7.get("panel_mode") == "dark" and d7.get("looks") == "Lite", d7)
+        apply_choice(c7, SENSITIVITY, "Watchful", "sensitivity")
+        d7 = json.loads(CFG.read_text(encoding="utf-8"))
+        pole("63 [1.12] Alerts Watchful lowers every threshold and keeps the Looks choice",
+             d7.get("gpu_temp_warn") == 78 and d7.get("ram_percent_warn") == 88 and d7.get("looks") == "Lite", d7)
+        pole("64 [1.12] an unknown stored choice falls back to the default",
+             current_choice({"looks": "Neon??"}, LOOKS, "looks", "Balanced") == "Balanced")
+        one = [{"Name": "Lkey Sentinel", "Command": "pythonw x", "Location": "HKU\\S-1\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"},
+               {"Name": "Docker Desktop", "Command": "d.exe", "Location": "Startup"}]
+        pole("65 [1.12] duplicate start-up: none when Sentinel is listed once",
+             startup_duplicate(one, "A", "P") is None)
+        two = one + [{"Name": "Lkey Sentinel.lnk", "Command": "Lkey Sentinel.lnk", "Location": "Startup"}]
+        d65 = startup_duplicate(two, "A", "P")
+        pole("66 [1.12] duplicate start-up: the Startup-folder shortcut is the one set aside, with its real path",
+             d65 and d65["kind"] == "folder" and d65["path"].endswith("Lkey Sentinel.lnk") and d65["path"].startswith("A"), d65)
+        two_lm = [{"Name": "Lkey Sentinel", "Command": "p", "Location": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"},
+                  {"Name": "Lkey Sentinel.lnk", "Command": "x", "Location": "Common Startup"}]
+        d66 = startup_duplicate(two_lm, "A", "P")
+        pole("66b [1.12] all-users duplicates go through Windows' Yes (admin), file first",
+             d66 and d66["kind"] == "admin_file" and d66["path"].startswith("P"), d66)
+        pl = plan_one_start(True, {"Lkey Sentinel": "old", "Lkey Sentinel 2": "pythonw lkey_sentinel.py"}, {},
+                            ["Lkey Sentinel.lnk", "desktop.ini"], "NEW")
+        pole("68 [1.12 ONE START] doubles collapse to one: shortcut moved, extra entry removed, own entry updated",
+             pl == [("move_lnk", "Lkey Sentinel.lnk"), ("del_run", "Lkey Sentinel 2"), ("set_run", "Lkey Sentinel", "NEW")], pl)
+        pole("69 [1.12 ONE START] already right: nothing to do",
+             plan_one_start(True, {"Lkey Sentinel": "NEW", "Steam": "s"}, {}, ["desktop.ini"], "NEW") == [])
+        pole("70 [1.12 ONE START] switched off: Sentinel's own entries go, other programs untouched",
+             plan_one_start(False, {"Lkey Sentinel": "NEW", "Steam": "s"}, {}, [], "NEW") == [("del_run", "Lkey Sentinel")])
+        pole("71 [1.12 ONE START] an all-users entry counts as the one: nothing added on top",
+             plan_one_start(True, {}, {"Lkey Sentinel": "x"}, [], "NEW") == [])
+        pole("72 [1.12 ONE START] a test or release copy never touches login",
+             _is_installed_copy() is False)
+        pole("67 [1.12] every repair explains itself and names a real Windows command",
+             all(len(r[1]) > 40 and any(k in r[2] for k in ("Checkpoint-Computer", "sfc /scannow", "DISM")) for r in REPAIRS))
+    finally:
+        CFG = keep_cfg2
+        shutil.rmtree(tmp7, ignore_errors=True)
     pole("59 [1.11] startup card: a program listed twice is named once as a duplicate; count is real",
          any("starts 2 times" in l for l in ls4) and h4.startswith("3 program") and any("containers" in l for l in ls4), ls4)
     h5, ls5 = explain_crashes([{"Id": 1002, "Message": "The program prusa-slicer.exe version 2.8 stopped interacting with Windows"},
