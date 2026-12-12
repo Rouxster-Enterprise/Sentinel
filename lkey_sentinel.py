@@ -27,6 +27,7 @@ try:
 except Exception:
     def fix_hint(x): return ""  # graceful if module missing
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -151,6 +152,8 @@ DEFAULTS = {
     "beacon_animate": True,    # tray orb breathes; False = static colour, no blink EVER
     "event_flash_seconds": 6,   # how long the blue "event logged" flash holds
     "panel_mode": "dark",       # Panel skin: dark | glass (Glass Engine) — click the Panel orb to cycle
+    "auto_update": True,        # check for a newer Sentinel by itself; False = only when you press Check
+    "auto_update_hours": 24,    # how often the automatic check runs
 }
 
 
@@ -1418,6 +1421,33 @@ def _single_instance_guard():
     return True
 
 
+def _auto_update_loop(cfg, first_wait=90):
+    """[AUTO UPDATE] Quietly check for a newer Sentinel soon after start, then
+    every auto_update_hours. Uses the same safe updater as the Check button:
+    newer versions only, must compile, staged and applied at the NEXT start,
+    old version backed up. Offline or up to date = silent. Logs to update_log.txt."""
+    import time as _t
+    log = CFG.parent / "update_log.txt"
+    def note(m):
+        if "up to date" in m or "skipped" in m:
+            return
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M} {m}\n")
+        except OSError:
+            pass
+        print(m)
+    _t.sleep(first_wait)
+    while cfg.get("auto_update", True):
+        try:
+            from sentinel_updater import check_for_updates
+            check_for_updates(notify=note, apply=True)
+        except Exception as _e:
+            note(f"Auto update check failed: {_e}")
+        _t.sleep(max(1, float(cfg.get("auto_update_hours", 24))) * 3600)
+
+
 def main():
     # apply any verified update that was staged on a previous run (safe: nothing
     # is running from the file yet). Never blocks startup if it fails.
@@ -1442,6 +1472,8 @@ def main():
     if not _single_instance_guard():   # [SINGLE INSTANCE]
         print("Sentinel is already watching — poked it to show its Panel.")
         return
+    if cfg.get("auto_update", True):   # [AUTO UPDATE] one instance only, after the guard
+        threading.Thread(target=_auto_update_loop, args=(cfg,), daemon=True).start()
     if "--tray" in sys.argv:
         try:
             run_tray(cfg)

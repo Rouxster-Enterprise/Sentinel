@@ -108,6 +108,10 @@ These are in testing and are **not in this download yet**:
 
 ---
 
+## Auto update
+
+From v1.10.0 Sentinel checks for a newer version by itself, about 90 seconds after it starts and then once a day. A new version is only taken if it is newer and passes its safety checks; it is put in place the next time Sentinel starts, and the old one is kept as a backup. Offline is fine. To turn it off, set "auto_update": false in app/data/sentinel.json.
+
 ## Made by
 
 [Rouxster Enterprise](https://github.com/Rouxster-Enterprise), Sparwood, BC, Canada. Part of the Lkey project.
