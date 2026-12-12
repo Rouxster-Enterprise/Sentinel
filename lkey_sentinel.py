@@ -170,6 +170,22 @@ def load_cfg():
     return cfg
 
 
+def save_setting(cfg, key, value):
+    """[EASY SETTINGS] change one setting and keep the user's other choices."""
+    cfg[key] = value
+    try:
+        cur = {}
+        try:
+            cur = json.loads(CFG.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        cur[key] = value
+        CFG.parent.mkdir(parents=True, exist_ok=True)
+        CFG.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def sample():
     """One lightweight reading. Degrades gracefully if a sensor is absent."""
     s = {"t": datetime.now().strftime("%H:%M:%S")}
@@ -1296,12 +1312,20 @@ def run_tray(cfg):
                 report(f"Doctor failed: {_e}")
         threading.Thread(target=_do, daemon=True).start()
 
+    def act_toggle_auto_update():
+        on = not cfg.get("auto_update", True)
+        save_setting(cfg, "auto_update", on)
+        report("\U0001f504 Automatic updates are now " + ("ON. Sentinel will keep itself up to date." if on else "OFF. Press 'Check for updates' when you want one."))
+        if on:
+            act_check_updates()
+
     actions = {
         "\U0001fa7a What's wrong?": act_doctor,
         "\U0001f4f8 Screenshot": act_screenshot,
         "Open captures": act_open_caps,
         "Free memory (safe)": act_free_mem,
         "Check for updates": act_check_updates,
+        "Auto updates on/off": act_toggle_auto_update,
     }
 
     def _quit(icon, item):
@@ -1318,6 +1342,10 @@ def run_tray(cfg):
     # source of truth, change once, both surfaces update.
     _menu_items = [pystray.MenuItem("Show Panel", _show_panel, default=True)]
     for _lbl, _fn in actions.items():
+        if _fn is act_toggle_auto_update:   # tray shows a tick when it's on
+            _menu_items.append(pystray.MenuItem("Auto updates", lambda *a: act_toggle_auto_update(),
+                                                checked=lambda item: bool(cfg.get("auto_update", True))))
+            continue
         _menu_items.append(pystray.MenuItem(_lbl, (lambda f: (lambda *a: f()))(_fn)))
     _menu_items.append(pystray.MenuItem("Quit", _quit))
     icon = pystray.Icon(
@@ -1439,12 +1467,13 @@ def _auto_update_loop(cfg, first_wait=90):
             pass
         print(m)
     _t.sleep(first_wait)
-    while cfg.get("auto_update", True):
-        try:
-            from sentinel_updater import check_for_updates
-            check_for_updates(notify=note, apply=True)
-        except Exception as _e:
-            note(f"Auto update check failed: {_e}")
+    while True:
+        if cfg.get("auto_update", True):
+            try:
+                from sentinel_updater import check_for_updates
+                check_for_updates(notify=note, apply=True)
+            except Exception as _e:
+                note(f"Auto update check failed: {_e}")
         _t.sleep(max(1, float(cfg.get("auto_update_hours", 24))) * 3600)
 
 
@@ -1472,7 +1501,7 @@ def main():
     if not _single_instance_guard():   # [SINGLE INSTANCE]
         print("Sentinel is already watching — poked it to show its Panel.")
         return
-    if cfg.get("auto_update", True):   # [AUTO UPDATE] one instance only, after the guard
+    if True:   # [AUTO UPDATE] one instance only, after the guard; the switch is read each round
         threading.Thread(target=_auto_update_loop, args=(cfg,), daemon=True).start()
     if "--tray" in sys.argv:
         try:
