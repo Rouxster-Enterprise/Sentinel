@@ -1731,6 +1731,198 @@ def _doctor_procs(top=8):
     return out
 
 
+# ---------------------------------------------------------------
+# [1.11 EXPLAIN MY PC] plain-words cards for things that normally take an expert.
+# Read-only: every card only READS Windows; nothing is changed. Parsers are pure
+# (tested by the poles); the PowerShell readers are thin and time-limited.
+# ---------------------------------------------------------------
+def _ps_json(cmd, timeout=25):
+    """Run one read-only PowerShell command, return parsed JSON or None. Never raises."""
+    try:
+        import subprocess as _sp
+        r = _sp.run([_sys_exe("WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive",
+                     "-Command", cmd + " | ConvertTo-Json -Depth 3 -Compress"],
+                    capture_output=True, text=True, timeout=timeout,
+                    creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+        out = (r.stdout or "").strip()
+        if not out:
+            return None
+        v = json.loads(out)
+        return v
+    except Exception:
+        return None
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+_UPDATE_KINDS = (
+    ("security intelligence update", "Defender virus definitions (routine, several a day)"),
+    ("malicious software removal tool", "Microsoft's monthly malware sweep"),
+    ("cumulative update for .net", ".NET update (helps programs that use .NET)"),
+    (".net framework", ".NET update (helps programs that use .NET)"),
+    ("cumulative update", "the monthly Windows update (security fixes)"),
+    ("security update", "a Windows security fix"),
+    ("driver", "a driver update (hardware)"),
+    ("feature update", "a big Windows version upgrade"),
+)
+_RESULT = {1: "still installing", 2: "installed OK", 3: "installed with warnings", 4: "FAILED", 5: "stopped"}
+
+
+def _ms_date(v):
+    """PowerShell JSON dates look like /Date(1797070000000)/ ; return 'YYYY-MM-DD HH:MM' or ''."""
+    try:
+        import re as _r
+        m = _r.search(r"(\d{10,})", str(v))
+        if not m:
+            return str(v)[:16]
+        return datetime.fromtimestamp(int(m.group(1)) / 1000).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def explain_updates(data):
+    """data: {'history': [{Title, Date, ResultCode}], 'reboot': bool, 'start': int, 'end': int}
+    -> (headline, [lines]) in plain words."""
+    data = data or {}
+    lines, failed = [], 0
+    for h in _as_list(data.get("history"))[:12]:
+        t = str(h.get("Title", "")).strip()
+        low = t.lower()
+        kind = next((k for key, k in _UPDATE_KINDS if key in low), None)
+        if kind is None:
+            import re as _r0
+            if _r0.search(r"\d{4}-\d{2} update", low):
+                kind = "the monthly Windows update"
+            elif "microsoft." in low or _r0.match(r"9[a-z0-9]{11}-", low):
+                kind = "a Microsoft Store app update (" + t.split("-", 1)[-1][:40] + ")"
+            else:
+                kind = t[:60] or "an update"
+        res = _RESULT.get(h.get("ResultCode"), "status unknown")
+        failed += res == "FAILED"
+        kb = ""
+        import re as _r
+        m = _r.search(r"KB\d{6,8}", t)
+        if m:
+            kb = f" ({m.group(0)})"
+        lines.append(f"{_ms_date(h.get('Date'))}  {kind}{kb}: {res}")
+    if not lines:
+        lines.append("No update history could be read (Windows may need a restart, or this PC blocks it).")
+    reb = bool(data.get("reboot"))
+    st, en = data.get("start"), data.get("end")
+    hours = f"{st}:00 to {en}:00" if isinstance(st, int) and isinstance(en, int) else "not set (Windows guesses them)"
+    lines.append(f"Active hours (Windows will not restart inside these): {hours}")
+    if reb:
+        head = "An update is waiting for a restart. It finishes the next time you restart; outside your active hours Windows may do it by itself."
+    elif failed:
+        head = f"{failed} update(s) failed. Usually the next try works; if one keeps failing, its KB number is the thing to look up."
+    else:
+        head = "Windows is up to date and nothing is waiting for a restart."
+    return head, lines
+
+
+def _read_updates():
+    hist = _ps_json("$s=New-Object -ComObject Microsoft.Update.Session; $h=$s.CreateUpdateSearcher(); "
+                    "$n=$h.GetTotalHistoryCount(); $(if($n -gt 0){$h.QueryHistory(0,[Math]::Min(12,$n)) | "
+                    "Where-Object {$_.Title} | Select-Object Title,ResultCode,"
+                    "@{n='Date';e={$_.Date.ToLocalTime().ToString('yyyy-MM-dd HH:mm')}}})")
+    reb = _ps_json("Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired'")
+    ah = _ps_json("Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' -ErrorAction SilentlyContinue | "
+                  "Select-Object ActiveHoursStart,ActiveHoursEnd") or {}
+    return {"history": hist, "reboot": bool(reb), "start": ah.get("ActiveHoursStart"), "end": ah.get("ActiveHoursEnd")}
+
+
+_KNOWN_STARTUP = {
+    "sentinel": "Sentinel, this program (keep)", "lkey": "Lkey (keep)", "tailscale": "Tailscale, private network (keep if you use it)",
+    "onedrive": "OneDrive file sync (keep if you use it)", "steam": "Steam game launcher (safe to turn off)",
+    "discord": "Discord (safe to turn off)", "securityhealth": "Windows Security tray icon (keep)",
+    "ngenuity": "HyperX lighting app (has hogged this PC before; turn off if not needed)",
+    "lightingservice": "ASUS lighting (has hogged this PC before; turn off if not needed)",
+    "edge": "Microsoft Edge helper (safe to turn off)", "teams": "Microsoft Teams (safe to turn off)",
+    "spotify": "Spotify (safe to turn off)", "epic": "Epic Games launcher (safe to turn off)",
+    "sharex": "ShareX screenshot tool (keep if you use it)", "keepass": "KeePassXC password vault (keep)",
+    "docker": "Docker Desktop (heavy; safe to turn off when you are not running containers)",
+    "googlechromeautolaunch": "Chrome opening itself at login (safe to turn off)",
+    "rtkaud": "Realtek audio driver helper (keep: your sound needs it)",
+}
+
+
+def explain_startup(items):
+    """items: [{Name, Command, Location}] -> (headline, [lines])."""
+    lines, seen = [], {}
+    for it in _as_list(items):
+        name = str(it.get("Name", "?")).strip()
+        key = name.lower().replace(".lnk", "").strip()
+        seen[key] = seen.get(key, 0) + 1
+        blob = (name + " " + str(it.get("Command", ""))).lower()
+        note = next((v for k, v in _KNOWN_STARTUP.items() if k in blob), "not on Sentinel's list: look it up before turning it off")
+        lines.append(f"{name}: {note}")
+    dup = [k for k, c in seen.items() if c > 1]
+    for k in dup:
+        lines.append(f"'{k}' starts {seen[k]} times: one entry is enough (the extra one only wastes a few seconds at login).")
+    n = sum(seen.values())
+    head = (f"{n} program(s) start when you log in." + (" Fewer means a faster start." if n > 8 else "")) if n else \
+        "No login programs could be read."
+    lines.append("To turn one off: Task Manager > Startup apps > right-click > Disable (undo the same way).")
+    return head, lines
+
+
+def _read_startup():
+    return _ps_json("Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location")
+
+
+def explain_crashes(events):
+    """events: [{Id, ProviderName, Message, TimeCreated}] from the last 7 days -> (headline, [lines])."""
+    import re as _r
+    apps, shut = {}, 0
+    for e in _as_list(events):
+        i = e.get("Id")
+        msg = str(e.get("Message", ""))
+        if i in (1000, 1002):
+            m = (_r.search(r"Faulting application name:?\s*([\w .()-]+?\.exe)", msg, _r.I)
+                 or _r.search(r"The program\s+([\w .()-]+?\.exe)", msg, _r.I)
+                 or _r.search(r"([\w.()-]+\.exe)", msg, _r.I))
+            name = m.group(1).strip() if m else "a program Windows did not name"
+            apps[name] = apps.get(name, 0) + 1
+        elif i in (41, 6008):
+            shut += 1
+    lines = [f"{a}: crashed or froze {c} time(s)" for a, c in sorted(apps.items(), key=lambda x: -x[1])[:10]]
+    if shut:
+        lines.append(f"The PC lost power or was cut off without shutting down {shut} time(s) (power cut, hard reset or a freeze).")
+    if not lines:
+        return "No crashes or sudden shutdowns in the last 7 days.", ["Clean week."]
+    top = lines[0].split(":")[0]
+    if top.lower() in ("pythonw.exe", "python.exe"):
+        tip = " That is Python running background tools (Sentinel or Lkey's helpers): their own crash logs name which one."
+    else:
+        tip = " Updating or reinstalling that program is the usual fix."
+    return (f"Most trouble this week: {top}." + tip, lines)
+
+
+def _read_crashes():
+    return _ps_json("$t=(Get-Date).AddDays(-7); @(Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000,1002;StartTime=$t} "
+                    "-MaxEvents 60 -ErrorAction SilentlyContinue) + @(Get-WinEvent -FilterHashtable @{LogName='System';Id=41,6008;"
+                    "StartTime=$t} -MaxEvents 20 -ErrorAction SilentlyContinue) | Select-Object Id,ProviderName,Message,TimeCreated")
+
+
+def explain_my_pc():
+    """All three cards as one printable text. Read-only. Never raises."""
+    out = []
+    for title, fn, reader in (("UPDATES", explain_updates, _read_updates),
+                              ("STARTS WITH WINDOWS", explain_startup, _read_startup),
+                              ("CRASHES AND FREEZES (7 days)", explain_crashes, _read_crashes)):
+        try:
+            head, lines = fn(reader())
+        except Exception as e:
+            head, lines = f"Could not read this one ({e}).", []
+        out.append(f"== {title}\n{head}\n" + "\n".join("  - " + l for l in lines))
+    return "\n\n".join(out)
+
+
+
 def _diagnose(cfg=None):
     """Return (headline, [lines]) — what is wrong, in plain words, with a
     cure attached to every finding. Observes only; never acts."""
@@ -1915,6 +2107,22 @@ def run_tray(cfg):
                 report(f"Free memory failed: {_e}")
         threading.Thread(target=_do, daemon=True).start()
 
+    def act_explain():                     # [1.11 EXPLAIN MY PC]
+        def _do():
+            try:
+                report("\U0001f50e reading updates, start-up programs and crashes\u2026")
+                _t = explain_my_pc()
+                heads = [b.split("\n")[1] for b in _t.split("\n\n") if "\n" in b]
+                report(" | ".join(heads)[:900])
+                print("\n" + _t + "\n")
+                try:
+                    (CFG.parent / "explain_my_pc.txt").write_text(_t, encoding="utf-8")
+                except OSError:
+                    pass
+            except Exception as _e:
+                report(f"Explain failed: {_e}")
+        threading.Thread(target=_do, daemon=True).start()
+
     def act_toggle_auto_update():      # [1.10 EASY SETTINGS]
         on = not cfg.get("auto_update", True)
         save_setting(cfg, "auto_update", on)
@@ -1945,6 +2153,7 @@ def run_tray(cfg):
 
     actions = {
         "\U0001fa7a What's wrong?": act_doctor,
+        "\U0001f50e Explain my PC": act_explain,
         "\U0001f4f8 Screenshot": act_screenshot,
         "Open captures": act_open_caps,
         "Free memory (safe)": act_free_mem,
@@ -2064,6 +2273,9 @@ def main():
             print(f"  ⚠️ {msg}")
         if not a:
             print("  ✅ all readings in the safe zone")
+        return
+    if "--explain" in sys.argv:        # [1.11 EXPLAIN MY PC] read-only, prints the three cards
+        print(explain_my_pc())
         return
     if "--doctor" in sys.argv:         # [PERF DOCTOR]
         print(doctor_text(cfg))
@@ -2497,6 +2709,35 @@ def selftest():
     finally:
         CFG = keep_cfg
         shutil.rmtree(tmp6, ignore_errors=True)
+    # ---- [1.11] Explain my PC parsers (pure, sample data)
+    h, ls = explain_updates({"history": [
+        {"Title": "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.465.58.0)", "Date": "/Date(1797065220000)/", "ResultCode": 2},
+        {"Title": "2026-12 Cumulative Update for Windows 11 (KB5143899)", "Date": "/Date(1797066240000)/", "ResultCode": 4}],
+        "reboot": True, "start": 3, "end": 21})
+    pole("55 [1.11] updates card: names the kind + KB, flags a failure, says a restart is waiting, shows active hours",
+         "Defender virus definitions" in ls[0] and "KB2267602" in ls[0] and "FAILED" in ls[1] and "monthly Windows update" in ls[1]
+         and "waiting for a restart" in h and "3:00 to 21:00" in ls[-1], (h, ls))
+    h2, ls2 = explain_startup([{"Name": "NGenuity2Helper", "Command": "x.exe"}, {"Name": "Mystery", "Command": "c:\\m.exe"}])
+    pole("56 [1.11] startup card: known programs explained, unknown ones flagged to look up, undo shown",
+         "hogged" in ls2[0] and "look it up" in ls2[1] and "Disable" in ls2[-1] and h2.startswith("2 program"), ls2)
+    h3, ls3 = explain_crashes([{"Id": 1000, "Message": "Faulting application name: game.exe, version 1"},
+                               {"Id": 1000, "Message": "Faulting application name: game.exe, version 1"},
+                               {"Id": 41, "Message": "The system has rebooted without cleanly shutting down first."}])
+    pole("57 [1.11] crashes card: counts per program, names the worst, counts sudden shutdowns",
+         "game.exe: crashed or froze 2" in ls3[0] and "game.exe" in h3 and "1 time" in ls3[-1], (h3, ls3))
+    pole("58 [1.11] crashes card: an empty week says so plainly", explain_crashes(None)[0].startswith("No crashes"))
+    h4, ls4 = explain_startup([{"Name": "Lkey Sentinel"}, {"Name": "Lkey Sentinel.lnk"}, {"Name": "Docker Desktop"}])
+    h6, ls6 = explain_updates({"history": [{"Title": "2026-12 Update (KB5143899) (26300.10253)", "Date": "2026-12-12 04:03", "ResultCode": 1},
+                                           {"Title": "9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2", "Date": "2026-12-11 20:10", "ResultCode": 2}]})
+    pole("61 [1.11] updates card: monthly update and Store app updates named; local time shown as given",
+         "monthly Windows update" in ls6[0] and "2026-12-12 04:03" in ls6[0] and "Store app" in ls6[1], ls6)
+    pole("59 [1.11] startup card: a program listed twice is named once as a duplicate; count is real",
+         any("starts 2 times" in l for l in ls4) and h4.startswith("3 program") and any("containers" in l for l in ls4), ls4)
+    h5, ls5 = explain_crashes([{"Id": 1002, "Message": "The program prusa-slicer.exe version 2.8 stopped interacting with Windows"},
+                               {"Id": 1000, "Message": "Faulting application name: pythonw.exe, version: 3.10"},
+                               {"Id": 1000, "Message": "Faulting application name: pythonw.exe, version: 3.10"}])
+    pole("60 [1.11] crashes card: hangs are named; Python is explained as background tools, not 'reinstall'",
+         "prusa-slicer.exe" in " ".join(ls5) and "background tools" in h5 and "reinstalling" not in h5, (h5, ls5))
     pole("20 [v470t BEAT] the poles never opened a .env or a private-named file", not opened, opened)
     print("\n%d/%d poles" % (n[0] - len(fails), n[0]))
     print("%d poles, %d failed" % (n[0], len(fails)))

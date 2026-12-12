@@ -108,6 +108,13 @@ These are in testing and are **not in this download yet**:
 
 ---
 
+## Explain my PC (1.11)
+
+One button in the Panel reads three things that normally take an expert, and says them in plain words. It only reads; it changes nothing.
+- Updates: what came in, which failed, whether one waits for a restart, and your active hours.
+- Programs that start with Windows: what each one is, which are safe to turn off, duplicates, and how to undo.
+- Crashes and freezes in the last 7 days: which programs, how often, and sudden power-offs.
+
 ## Auto update
 
 From v1.10.2 Sentinel checks for a newer version by itself, about 90 seconds after it starts and then once a day. It only accepts a release signed with the Rouxster Enterprise release key (sentinel_release_key.pub): the signature, every file's fingerprint and size are checked, older versions are refused, and the update is put in place the next time Sentinel starts with the old files kept as a backup. Offline is fine. To turn it off or back on, right-click the Sentinel icon and click "Auto updates" (a tick means on), or press "Auto updates on/off" in the Panel. No files to edit.

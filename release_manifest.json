@@ -1,8 +1,8 @@
 {
  "files": {
   "lkey_sentinel.py": {
-   "sha256": "f8b9c41211cc94c19caa112e3d0f358e17e0c9fa9765003830cfed9dce63ed99",
-   "size": 117805
+   "sha256": "c40f7170e7c4f12d45dfe9ccbfc05d42a2f7c61ba7bfe387079af93def2b4ec0",
+   "size": 131652
   },
   "sentinel_updater.py": {
    "sha256": "e5a3a9decdc5c9f3928c82157108161ff47379d0abdca4f353ebd13523f1466f",
@@ -10,6 +10,6 @@
   }
  },
  "product": "sentinel",
- "released": "2026-12-12T08:54:46Z",
- "version": "1.10.2"
+ "released": "2026-12-12T10:51:08Z",
+ "version": "1.11.0"
 }
