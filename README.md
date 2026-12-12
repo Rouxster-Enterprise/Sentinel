@@ -110,7 +110,7 @@ These are in testing and are **not in this download yet**:
 
 ## Auto update
 
-From v1.10.0 Sentinel checks for a newer version by itself, about 90 seconds after it starts and then once a day. A new version is only taken if it is newer and passes its safety checks; it is put in place the next time Sentinel starts, and the old one is kept as a backup. Offline is fine. To turn it off or back on, right-click the Sentinel icon and click "Auto updates" (a tick means on), or press "Auto updates on/off" in the Panel. No files to edit.
+From v1.10.2 Sentinel checks for a newer version by itself, about 90 seconds after it starts and then once a day. It only accepts a release signed with the Rouxster Enterprise release key (sentinel_release_key.pub): the signature, every file's fingerprint and size are checked, older versions are refused, and the update is put in place the next time Sentinel starts with the old files kept as a backup. Offline is fine. To turn it off or back on, right-click the Sentinel icon and click "Auto updates" (a tick means on), or press "Auto updates on/off" in the Panel. No files to edit.
 
 ## Made by
 

@@ -1,46 +1,66 @@
 #!/usr/bin/env python3
-"""🔄 SENTINEL SELF-UPDATER — safe, pull-based, verify-before-swap.
+"""SENTINEL SELF-UPDATER v2.0 - pull-based, SIGNED, verify-before-swap.
 
-PHILOSOPHY (why it's built this way):
-  This code updates itself from a PUBLIC repo. That's a supply chain, so every
-  step is a guardrail. It is PULL-based (this machine chooses to check; nobody
-  pushes code IN), VERSION-GATED (only strictly-newer versions), VERIFIED
-  (downloads to temp, must compile, before anything is swapped), REVERSIBLE
-  (backs up the current version), and NON-DISRUPTIVE (never overwrites the
-  running file mid-run — stages for next start).
+Why it is built this way: this code updates itself from a public repo, which is
+a supply chain. v1 trusted anything that compiled. v2 trusts only what the
+release key signed:
 
-  It will NEVER:
-    - downgrade (older remote version is ignored)
-    - swap in a download that is empty, truncated, or won't compile
-    - delete the old version (it's backed up)
-    - touch anything but its own sentinel file
+  * ONE signed file per release: release_manifest.json, signed in the minisign
+    "ED" format (anyone can check it with the official minisign tool too).
+  * The manifest names every file with its exact size and SHA-256, so nothing
+    can be swapped, mixed or added.
+  * Strictly newer than the running version AND than the highest version this
+    PC has ever verified (no rollback, no replay).
+  * Hard size caps on every download (no endless data).
+  * The staged files are checked AGAIN against the signed manifest at start-up,
+    before the swap (a file dropped into the folder by something else is refused).
+  * Fails closed: no release key installed, no 'cryptography' package, a bad
+    signature or a size hit = no update, a plain line, the current version runs.
+  * The old version is backed up; nothing is deleted.
 
-Usage:
-    from sentinel_updater import check_for_updates
-    check_for_updates(notify=print)          # check + stage if newer
-    check_for_updates(notify=print, apply=False)  # check only, report
+Usage (unchanged from v1):
+    from sentinel_updater import check_for_updates, apply_staged_update
+    check_for_updates(notify=print)               # check + stage if newer
+    check_for_updates(notify=print, apply=False)  # check only
 """
-import re
+import base64
+import hashlib
+import json
 import os
+import re
 import shutil
-import tempfile
+import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+
+UPDATER_VERSION = "2.0"
 
 # --- CONFIG: the PUBLIC source this pulls from (read-only, no auth needed) ---
 RAW_BASE = "https://raw.githubusercontent.com/Rouxster-Enterprise/Lkey-Sentinel/main"
-REMOTE_VERSION_URL = f"{RAW_BASE}/VERSION"
-REMOTE_CODE_URL = f"{RAW_BASE}/lkey_sentinel.py"
+# A mirror (a test server, or another host if GitHub is down) may be named in SENTINEL_UPDATE_BASE.
+# Safe by design: a mirror is never trusted, every byte must still match the release key's signature.
+RAW_BASE = os.environ.get("SENTINEL_UPDATE_BASE", "").rstrip("/") or RAW_BASE
+MANIFEST_NAME = "release_manifest.json"
+SIG_NAME = MANIFEST_NAME + ".minisig"
+PRODUCT = "sentinel"
+
+# Only these files may ever be written by an update (no paths, no surprises).
+ALLOWED_FILES = ("lkey_sentinel.py", "sentinel_fixes.py", "sentinel_updater.py")
+MANIFEST_CAP = 64 * 1024        # bytes
+SIG_CAP = 4 * 1024
+FILE_CAP = 2 * 1024 * 1024      # no single Sentinel file is near 2 MB
 
 HERE = Path(__file__).resolve().parent
 LOCAL_VERSION_FILE = HERE / "VERSION"
-LOCAL_CODE_FILE = HERE / "lkey_sentinel.py"
-STAGED_UPDATE = HERE / "lkey_sentinel.py.staged"   # applied on next start
+PUBKEY_FILE = HERE / "sentinel_release_key.pub"      # minisign public key file
+STATE_FILE = HERE / "app" / "data" / "update_state.json"
+STAGE_DIR = HERE / "update_staged"                   # applied on next start
 
 
+# ---------------------------------------------------------------- helpers
 def parse_version(v):
-    """'1.2.3' -> (1,2,3). Robust against whitespace/junk; unknown -> (0,)."""
+    """'1.2.3' -> (1,2,3). Junk -> (0,)."""
     try:
         nums = re.findall(r"\d+", str(v).strip())
         return tuple(int(n) for n in nums[:3]) or (0,)
@@ -52,153 +72,299 @@ def _read_local_version():
     try:
         return LOCAL_VERSION_FILE.read_text(encoding="utf-8").strip()
     except Exception:
-        return "0.0.0"   # no local version file -> treat as oldest
+        return "0.0.0"
 
 
-def _fetch(url, timeout=10):
-    """Fetch a URL's text. Returns None on any failure (offline, 404, etc.)."""
+def _read_state():
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "LkeySentinel-Updater"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", errors="replace")
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return st if isinstance(st, dict) else {}   # [PG4] valid JSON but not an object (fuzzing, Dec 8)
     except Exception:
-        return None
+        return {}
 
 
-def _verify_code(content):
-    """A downloaded update MUST be non-empty, look like code, and COMPILE.
-    (Compile is checked independently so a long-but-broken file is still caught.)"""
-    if not content or len(content) < 200:
-        return False, "download empty or truncated"
-    if "def " not in content or "import " not in content:
-        return False, "does not look like the sentinel source"
+def _write_state(state):
     try:
-        compile(content, "<downloaded_update>", "exec")
-    except SyntaxError as e:
-        return False, f"downloaded code won't compile: {e}"
-    # sanity: the real sentinel has these hallmarks
-    if "def watch" not in content or "def sample" not in content:
-        return False, "missing expected sentinel functions — refusing"
-    return True, "valid"
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+        return True
+    except Exception:
+        return False
 
 
-def check_for_updates(notify=print, apply=True):
-    """Check the public repo for a newer version. If found and valid, stage it
-    (or report only if apply=False). Returns a short status string."""
-    local_v = _read_local_version()
-
-    remote_v = _fetch(REMOTE_VERSION_URL)
-    if remote_v is None:
-        notify("🔄 Update check skipped (couldn't reach the update server — that's OK, offline is fine).")
-        return "offline"
-    remote_v = remote_v.strip()
-
-    if parse_version(remote_v) <= parse_version(local_v):
-        notify(f"🔄 Sentinel is up to date (v{local_v}).")
-        return "current"
-
-    # a newer version exists
-    notify(f"🔄 Update available: v{local_v} → v{remote_v}")
-    if not apply:
-        return f"available:{remote_v}"
-
-    # download the new code to a temp file
-    new_code = _fetch(REMOTE_CODE_URL)
-    if new_code is None:
-        notify("🔄 Couldn't download the update — will try again next time.")
-        return "download_failed"
-
-    ok, why = _verify_code(new_code)
-    if not ok:
-        notify(f"🔄 Update REJECTED for safety: {why}. Keeping current version.")
-        return f"rejected:{why}"
-
-    # write to a temp file first, verify it lands intact, then stage
+def _fetch_bytes(url, cap, timeout=10):
+    """Fetch at most `cap` bytes. Returns (bytes, None) or (None, reason)."""
+    low = url.lower()
+    if not (low.startswith("https://") or low.startswith("http://127.0.0.1:") or low.startswith("http://localhost:")):
+        return None, "update address must be https (or this PC's own test server)"   # [PG1] no file:// etc. (Bandit B310)
     try:
-        fd, tmp = tempfile.mkstemp(suffix=".py", dir=str(HERE))
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(new_code)
-        # re-verify the file on disk compiles (belt and suspenders)
-        compile(Path(tmp).read_text(encoding="utf-8"), "<staged>", "exec")
-        # stage it — applied on next start, NOT mid-run (avoids file locks)
-        shutil.move(tmp, STAGED_UPDATE)
-        # write the new version marker alongside the staged update
-        (HERE / "VERSION.staged").write_text(remote_v, encoding="utf-8")
-    except Exception as e:
-        notify(f"🔄 Staging failed ({e}) — current version untouched.")
+        req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Updater/" + UPDATER_VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(cap + 1)
+        if len(data) > cap:
+            return None, "download bigger than its limit"
+        return data, None
+    except urllib.error.HTTPError as e:   # the server answered: a missing file is not "offline"
+        return None, f"the update server has no {url.rsplit('/', 1)[-1]} (HTTP {e.code})"
+    except Exception:
+        return None, "offline"
+
+
+# ------------------------------------------------------- minisign verify
+class VerifyError(Exception):
+    pass
+
+
+def load_public_key(text):
+    """minisign public key file -> (key_id, Ed25519PublicKey)."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except Exception:
+        raise VerifyError("the 'cryptography' package is missing, so updates are off")
+    lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
+    b64 = lines[-1] if lines else ""
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise VerifyError("release key file is damaged")
+    if len(raw) != 42 or raw[:2] != b"Ed":
+        raise VerifyError("release key file is not an Ed25519 minisign key")
+    return raw[2:10], Ed25519PublicKey.from_public_bytes(raw[10:42])
+
+
+def verify_minisig(data, sig_text, key_id, pubkey):
+    """Verify a minisign 'ED' (prehashed) signature. Returns the trusted comment."""
+    from cryptography.exceptions import InvalidSignature
+    lines = sig_text.replace("\r\n", "\n").split("\n")
+    if len(lines) < 4 or not lines[0].startswith("untrusted comment:") \
+            or not lines[2].startswith("trusted comment: "):
+        raise VerifyError("signature file has the wrong shape")
+    try:
+        blob = base64.b64decode(lines[1].strip(), validate=True)
+        gsig = base64.b64decode(lines[3].strip(), validate=True)
+    except Exception:
+        raise VerifyError("signature file is damaged")
+    if len(blob) != 74 or len(gsig) != 64:
+        raise VerifyError("signature file has the wrong length")
+    if blob[:2] != b"ED":
+        raise VerifyError("only prehashed (ED) signatures are accepted")
+    if blob[2:10] != key_id:
+        raise VerifyError("signed by a different key")
+    sig = blob[10:74]
+    trusted = lines[2][len("trusted comment: "):]
+    try:
+        pubkey.verify(sig, hashlib.blake2b(data, digest_size=64).digest())
+        pubkey.verify(gsig, sig + trusted.encode("utf-8"))
+    except InvalidSignature:
+        raise VerifyError("signature does not match")
+    return trusted
+
+
+def check_manifest(manifest_bytes, sig_text, pub_text, local_version, state):
+    """Everything about a release that can be checked before any file is
+    fetched. Returns the parsed manifest or raises VerifyError."""
+    key_id, pub = load_public_key(pub_text)
+    trusted = verify_minisig(manifest_bytes, sig_text, key_id, pub)
+    try:
+        m = json.loads(manifest_bytes.decode("utf-8"))
+    except Exception:
+        raise VerifyError("manifest is not valid JSON")
+    if not isinstance(m, dict):
+        raise VerifyError("manifest is not a list of files")   # [PG4] signed but not an object (fuzzing)
+    if not isinstance(state, dict):
+        state = {}
+    ver = str(m.get("version", ""))
+    if m.get("product") != PRODUCT or not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+        raise VerifyError("manifest is for another product or has no version")
+    fields = dict(kv.split("=", 1) for kv in trusted.split() if "=" in kv)
+    if fields.get("product") != PRODUCT or fields.get("version") != ver:
+        raise VerifyError("signed comment does not name this release")
+    files = m.get("files")
+    if not isinstance(files, dict) or not files:
+        raise VerifyError("manifest lists no files")
+    for name, info in files.items():
+        if name not in ALLOWED_FILES:
+            raise VerifyError(f"manifest names a file Sentinel never updates: {name!r}")
+        if not isinstance(info, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(info.get("sha256", ""))) \
+                or not isinstance(info.get("size"), int) or not 0 < info["size"] <= FILE_CAP:
+            raise VerifyError(f"manifest entry for {name} is malformed")
+    if parse_version(ver) <= parse_version(local_version):
+        raise VerifyError("not newer than this PC's version")
+    if parse_version(ver) <= parse_version(state.get("highest", "0.0.0")) \
+            and state.get("highest_manifest_sha256") != hashlib.sha256(manifest_bytes).hexdigest():
+        raise VerifyError("older than a release this PC already verified")
+    return m
+
+
+def _check_file(name, data, m):
+    info = m["files"][name]
+    if len(data) != info["size"] or hashlib.sha256(data).hexdigest() != info["sha256"]:
+        raise VerifyError(f"{name} does not match its signed fingerprint")
+    if name.endswith(".py"):
         try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
+            compile(data.decode("utf-8"), name, "exec")
+        except Exception as e:
+            raise VerifyError(f"{name} will not compile: {e}")
+
+
+# ------------------------------------------------------------- public API
+def check_for_updates(notify=print, apply=True):
+    """Check the public repo for a newer SIGNED release; stage it if apply."""
+    local_v = _read_local_version()
+    if not PUBKEY_FILE.exists():
+        notify("Update check off: the release key isn't installed on this PC yet.")
+        return "no_key"
+    pub_text = PUBKEY_FILE.read_text(encoding="utf-8")
+
+    mbytes, why = _fetch_bytes(f"{RAW_BASE}/{MANIFEST_NAME}", MANIFEST_CAP)
+    sbytes, why2 = (None, why) if mbytes is None else _fetch_bytes(f"{RAW_BASE}/{SIG_NAME}", SIG_CAP)
+    if mbytes is None and why and "HTTP 404" in why:
+        notify("No signed Sentinel release is published yet; nothing to update.")
+        return "no_release"
+    if mbytes is None or sbytes is None:
+        reason = why or why2
+        if reason == "offline":
+            notify("Update check skipped (couldn't reach the update server; offline is fine).")
+            return "offline"
+        notify(f"Update REFUSED for safety: {reason}.")
+        return f"rejected:{reason}"
+
+    state = _read_state()
+    try:
+        m = check_manifest(mbytes, sbytes.decode("utf-8", "replace"), pub_text, local_v, state)
+    except VerifyError as e:
+        if "not newer" in str(e):
+            notify(f"Sentinel is up to date (v{local_v}).")
+            return "current"
+        notify(f"Update REFUSED for safety: {e}. Keeping v{local_v}.")
+        return f"rejected:{e}"
+
+    ver = m["version"]
+    notify(f"Signed update available: v{local_v} -> v{ver}")
+    if not apply:
+        return f"available:{ver}"
+
+    blobs = {}
+    for name in m["files"]:
+        data, why = _fetch_bytes(f"{RAW_BASE}/{name}", m["files"][name]["size"])
+        if data is None:
+            if why != "offline":      # bigger than its signed size = tampered, not a hiccup
+                notify(f"Update REFUSED for safety: {name} is {why}. Keeping v{local_v}.")
+                return f"rejected:{name} {why}"
+            notify("Couldn't download the update; will try again next time.")
+            return "download_failed"
+        try:
+            _check_file(name, data, m)
+        except VerifyError as e:
+            notify(f"Update REFUSED for safety: {e}. Keeping v{local_v}.")
+            return f"rejected:{e}"
+        blobs[name] = data
+
+    try:
+        tmpdir = HERE / "update_staging.tmp"
+        if tmpdir.exists():
+            shutil.rmtree(tmpdir)
+        tmpdir.mkdir()
+        for name, data in blobs.items():
+            (tmpdir / name).write_bytes(data)
+        (tmpdir / MANIFEST_NAME).write_bytes(mbytes)
+        (tmpdir / SIG_NAME).write_bytes(sbytes)
+        if STAGE_DIR.exists():
+            shutil.rmtree(STAGE_DIR)
+        os.replace(tmpdir, STAGE_DIR)
+    except Exception as e:
+        notify(f"Staging failed ({e}); current version untouched.")
         return "stage_failed"
 
-    notify(f"🔄 Update v{remote_v} downloaded + verified. It will apply next time "
-           "Sentinel starts. (Your current version keeps running until then.)")
-    return f"staged:{remote_v}"
+    state.update(highest=ver, highest_manifest_sha256=hashlib.sha256(mbytes).hexdigest(),
+                 verified_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if not _write_state(state):
+        notify("Note: couldn't save the update memory file (app/data/update_state.json); "
+               "the update is still signed and staged, but replay protection is weaker until it can be saved.")
+    notify(f"Update v{ver} downloaded and its signature verified. It applies the next "
+           "time Sentinel starts (this version keeps running until then).")
+    return f"staged:{ver}"
 
 
 def apply_staged_update(notify=print):
-    """Called at STARTUP: if a verified update was staged, back up the current
-    version and swap the staged one in. Safe because nothing's running from the
-    file yet at startup. Returns True if an update was applied."""
-    if not STAGED_UPDATE.exists():
+    """At START-UP: re-verify the staged release against its signature, back up
+    the current files, swap. Returns True if an update was applied."""
+    if not STAGE_DIR.exists():
         return False
-    try:
-        # verify the staged file STILL compiles (paranoia — it was verified at
-        # download, but disk could have changed)
-        staged_code = STAGED_UPDATE.read_text(encoding="utf-8")
-        compile(staged_code, "<staged_apply>", "exec")
-    except Exception as e:
-        notify(f"🔄 Staged update failed final check ({e}) — discarding it, keeping current.")
+
+    def _discard(reason):
+        notify(f"Staged update refused at start-up ({reason}); discarding it, keeping the current version.")
         try:
-            STAGED_UPDATE.unlink()
+            shutil.rmtree(STAGE_DIR)
         except Exception:
             pass
         return False
 
-    # back up current version (reversible!)
+    try:
+        if not PUBKEY_FILE.exists():
+            return _discard("no release key")
+        mbytes = (STAGE_DIR / MANIFEST_NAME).read_bytes()
+        stext = (STAGE_DIR / SIG_NAME).read_text(encoding="utf-8")
+        # state may already hold this exact manifest as 'highest'; that is allowed
+        m = check_manifest(mbytes, stext, PUBKEY_FILE.read_text(encoding="utf-8"),
+                           _read_local_version(), _read_state())
+        staged_names = sorted(p.name for p in STAGE_DIR.iterdir()
+                              if p.name not in (MANIFEST_NAME, SIG_NAME))
+        if staged_names != sorted(m["files"]):
+            return _discard("staged files differ from the signed list")
+        blobs = {}
+        for name in m["files"]:
+            data = (STAGE_DIR / name).read_bytes()
+            _check_file(name, data, m)
+            blobs[name] = data
+    except VerifyError as e:
+        return _discard(str(e))
+    except Exception as e:
+        return _discard(f"could not read it: {e}")
+
     try:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        if LOCAL_CODE_FILE.exists():
-            shutil.copy2(LOCAL_CODE_FILE, HERE / f"lkey_sentinel.py.bak_{stamp}")
-        # swap in the staged version
-        shutil.move(str(STAGED_UPDATE), str(LOCAL_CODE_FILE))
-        # promote the staged version marker
-        staged_ver = HERE / "VERSION.staged"
-        if staged_ver.exists():
-            shutil.move(str(staged_ver), str(LOCAL_VERSION_FILE))
-        notify("🔄 Update applied ✅ (previous version backed up — safe to roll back).")
+        bak = HERE / f"update_backup_{stamp}"
+        bak.mkdir()
+        for name in list(blobs) + ["VERSION"]:
+            if (HERE / name).exists():
+                shutil.copy2(HERE / name, bak / name)
+        for name, data in blobs.items():
+            tmp = HERE / (name + ".new")
+            tmp.write_bytes(data)
+            os.replace(tmp, HERE / name)
+        LOCAL_VERSION_FILE.write_text(m["version"], encoding="utf-8")
+        shutil.rmtree(STAGE_DIR, ignore_errors=True)
+        notify(f"Update v{m['version']} applied (previous files backed up in {bak.name}).")
         return True
     except Exception as e:
-        notify(f"🔄 Couldn't apply staged update ({e}) — current version intact.")
+        notify(f"Couldn't apply the staged update ({e}); restoring from backup.")
+        try:
+            for p in bak.iterdir():
+                shutil.copy2(p, HERE / p.name)
+        except Exception:
+            pass
         return False
 
 
 if __name__ == "__main__":
     import sys
     if "--apply-staged" in sys.argv:
-        applied = apply_staged_update()
-        print("applied" if applied else "nothing staged")
+        print("applied" if apply_staged_update() else "nothing staged")
     elif "--update-now" in sys.argv:
-        # one obvious command: check + stage + apply immediately, no restart wait
         result = check_for_updates(apply=True)
         if result.startswith("staged:"):
-            print("Update staged. Applying now...")
-            if apply_staged_update():
-                print("✅ Update applied. Restart Sentinel to run the new version.")
-            else:
-                print("⚠️ Staged but couldn't apply — will apply on next Sentinel start.")
+            print("Applying now...")
+            print("Applied. Restart Sentinel to run the new version." if apply_staged_update()
+                  else "Staged; it will apply on next start.")
         else:
             print(f"Result: {result}")
+    elif "--go" in sys.argv:
+        print(check_for_updates(apply=True))
     else:
-        # check-only by default when run manually, so nothing surprises you
-        if "--go" in sys.argv:
-            print(check_for_updates(apply=True))
-        else:
-            # bare run = check + tell the user how to actually apply
-            status = check_for_updates(apply=False)
-            print(status)
-            if status.startswith("available:"):
-                print("\n→ To download + apply this update, run:")
-                print("    python sentinel_updater.py --update-now")
+        status = check_for_updates(apply=False)
+        print(status)
+        if status.startswith("available:"):
+            print("\nTo download + apply this signed update, run:\n    python sentinel_updater.py --update-now")

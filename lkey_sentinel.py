@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""LKEY ORGAN :: LKEY SENTINEL (monitors gaming rig health, warns before crashes, logs system state)
+
+TAGS: gaming, crash-prevention, log-recording, network, secrets, shell, writes-files
+TESTS: --selftest
+"""
+
 # ==========================================
 # 🛡️ LKEY SENTINEL v1.0 — the featherweight Beta
 # ==========================================
@@ -13,6 +19,7 @@
 #   python lkey_sentinel.py              -> watch, warn, log (console)
 #   python lkey_sentinel.py --tray       -> run quietly in the system tray
 #   python lkey_sentinel.py --once       -> single snapshot + exit
+#   python lkey_sentinel.py --selftest   -> the offline poles: the beat and the guarded loop
 #
 # Thresholds are conservative and tunable via app/data/sentinel.json.
 # Everything is READ-ONLY toward the system: it observes, it never throttles
@@ -27,7 +34,6 @@ try:
 except Exception:
     def fix_hint(x): return ""  # graceful if module missing
 import sys
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -152,9 +158,77 @@ DEFAULTS = {
     "beacon_animate": True,    # tray orb breathes; False = static colour, no blink EVER
     "event_flash_seconds": 6,   # how long the blue "event logged" flash holds
     "panel_mode": "dark",       # Panel skin: dark | glass (Glass Engine) — click the Panel orb to cycle
-    "auto_update": True,        # check for a newer Sentinel by itself; False = only when you press Check
+    # [A2 HONEST DANGER] red only for what precedes failure; full RAM/VRAM is "busy", not danger
+    "commit_danger_pct": 95,    # % of Windows' commit limit in use (what actually makes programs fail)
+    "busy_margin": 3,           # RAM/VRAM amber only above this PC's own 95th percentile + this many points
+    "baseline_min_samples": 2000,  # ~3 h of 5 s readings before the PC's own normal is trusted
+    "alert_reminder_seconds": 3600,  # one reminder per episode at most, after this long
+    # [A3 HEAT] no-driver heat signals (Windows performance counters)
+    "heat_throttle_min": 1,     # % Passive Limit below 100 by at least this = Windows cooling the CPU = red
+    "slow_busy_pct": 85,        # busy at least this ...
+    "slow_perf_pct": 85,        # ... while running under this % of rated speed ...
+    "slow_load_samples": 12,    # ... for 60 s = amber "slowing under load"
+    # [1.10 AUTO UPDATE] change both with one click: tray "Auto updates" tick or the Panel button
+    "auto_update": True,        # check for a newer SIGNED Sentinel by itself
     "auto_update_hours": 24,    # how often the automatic check runs
 }
+
+
+def save_setting(cfg, key, value):
+    """[1.10 EASY SETTINGS] change one setting, keep every other choice the user made."""
+    cfg[key] = value
+    try:
+        cur = {}
+        try:
+            cur = json.loads(CFG.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        cur[key] = value
+        CFG.parent.mkdir(parents=True, exist_ok=True)
+        CFG.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+_QUIET_UPDATE = ("current", "offline", "no_release", "no_key")
+
+
+def auto_update_round(cfg, check=None, log=None):
+    """[1.10 AUTO UPDATE] one automatic round. Off = does nothing. Uses the SAME signed
+    updater as the Check button (signature, sizes, hashes, staged, applied next start).
+    Nothing new / offline = silent; anything else goes to app/data/update_log.txt."""
+    if not cfg.get("auto_update", True):
+        return "off"
+    msgs = []
+    try:
+        if check is None:
+            from sentinel_updater import check_for_updates as check
+        status = str(check(notify=msgs.append, apply=True))
+    except Exception as e:
+        status, msgs = "error", [f"Auto update check failed: {e}"]
+    if status not in _QUIET_UPDATE and msgs:
+        log = log or (CFG.parent / "update_log.txt")
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                for m in msgs:
+                    f.write(f"{datetime.now():%Y-%m-%d %H:%M} {m}\n")
+        except OSError:
+            pass
+    return status
+
+
+def _auto_update_loop(cfg, first_wait=90):
+    """Runs for the life of the app; reads the on/off switch every round."""
+    time.sleep(first_wait)
+    while True:
+        auto_update_round(cfg)
+        try:
+            hrs = max(1.0, float(cfg.get("auto_update_hours", 24)))
+        except (TypeError, ValueError):
+            hrs = 24.0                   # a typo in the settings never stops the updates
+        time.sleep(hrs * 3600)
 
 
 def load_cfg():
@@ -168,22 +242,6 @@ def load_cfg():
         except OSError:
             pass
     return cfg
-
-
-def save_setting(cfg, key, value):
-    """[EASY SETTINGS] change one setting and keep the user's other choices."""
-    cfg[key] = value
-    try:
-        cur = {}
-        try:
-            cur = json.loads(CFG.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        cur[key] = value
-        CFG.parent.mkdir(parents=True, exist_ok=True)
-        CFG.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-    except OSError:
-        pass
 
 
 def sample():
@@ -219,13 +277,248 @@ def sample():
         pynvml.nvmlShutdown()
     except Exception:
         pass  # no NVML -> GPU fields simply absent; CPU/RAM watch still works
+    c = commit_reading()                  # [A2 HONEST DANGER] Windows only; absent elsewhere
+    s.update(_pdh().read())               # [A3 HEAT] no-admin, no-driver throttle signals (Windows)
+    if c:
+        s["commit"], s["commit_gb"], s["commit_limit_gb"] = c
     _flight_record(s)
     return s
 
 
+def _win_exe(name):
+    """[PG1] Full path under %SystemRoot%: a program started by bare name could be a look-alike dropped in the
+    current folder or early on PATH (Bandit B607, Dec 8)."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), name) if os.name == "nt" else name
+
+
+def _sys_exe(*parts):
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", *parts) if os.name == "nt" else parts[-1]
+
+
+def commit_reading():
+    """[A2 HONEST DANGER] Windows commit charge against the commit limit, from psapi GetPerformanceInfo
+    (PERFORMANCE_INFORMATION: CommitTotal = pages currently committed; CommitLimit = pages that can be
+    committed without growing the paging file; both in pages of PageSize bytes). Programs fail for memory
+    when commit hits the limit, so this, not RAM %, is the danger signal. -> (pct, used_gb, limit_gb) or None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PI(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("CommitTotal", ctypes.c_size_t),
+                        ("CommitLimit", ctypes.c_size_t), ("CommitPeak", ctypes.c_size_t),
+                        ("PhysicalTotal", ctypes.c_size_t), ("PhysicalAvailable", ctypes.c_size_t),
+                        ("SystemCache", ctypes.c_size_t), ("KernelTotal", ctypes.c_size_t),
+                        ("KernelPaged", ctypes.c_size_t), ("KernelNonpaged", ctypes.c_size_t),
+                        ("PageSize", ctypes.c_size_t), ("HandleCount", wintypes.DWORD),
+                        ("ProcessCount", wintypes.DWORD), ("ThreadCount", wintypes.DWORD)]
+        pi = _PI()
+        pi.cb = ctypes.sizeof(_PI)
+        if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb) or not pi.CommitLimit:
+            return None
+        ps = pi.PageSize or 4096
+        gib = float(1 << 30)   # Task Manager's "GB" are GiB (1024^3): match it, so the numbers agree on screen
+        return (round(pi.CommitTotal / pi.CommitLimit * 100, 1),
+                round(pi.CommitTotal * ps / gib, 1), round(pi.CommitLimit * ps / gib, 1))
+    except Exception:  # noqa: BLE001 -- a missing reading never stops the watch
+        return None
+
+
+class _PdhValue(__import__("ctypes").Structure):
+    _fields_ = [("CStatus", __import__("ctypes").c_ulong), ("d", __import__("ctypes").c_double)]
+
+
+class _PdhItem(__import__("ctypes").Structure):
+    _fields_ = [("name", __import__("ctypes").c_wchar_p), ("v", _PdhValue)]
+
+
+class PdhReader:
+    """[A3 HEAT] Windows performance counters through pdh.dll (ctypes): no admin, no kernel driver, no
+    PowerShell process. A security tool must never ship a vulnerable driver (WinRing0, CVE-2020-14979), so
+    Sentinel reads only what Windows already exposes safely:
+      cpu_perf       \\Processor Information(_Total)\\% Processor Performance (speed vs rated; >100 = turbo)
+      passive_limit  \\Thermal Zone Information(*)\\% Passive Limit (under 100 = Windows slowing the CPU for heat)
+      zone_temp      \\Thermal Zone Information(*)\\Temperature (a BOARD zone, often static: logged, never alarmed)
+    Off Windows, or if a counter is missing, the key is simply absent."""
+    PATHS = {"cpu_perf": "\\Processor Information(_Total)\\% Processor Performance",
+             "zone_k": "\\Thermal Zone Information(*)\\Temperature",
+             "passive": "\\Thermal Zone Information(*)\\% Passive Limit"}
+    FMT = 0x00000200 | 0x00008000         # PDH_FMT_DOUBLE | PDH_FMT_NOCAP100 (turbo goes past 100)
+    MORE_DATA = 0x800007D2
+
+    def __init__(self):
+        self.ok, self.q, self.c = False, None, {}
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            self.ct, self.pdh = ctypes, ctypes.windll.pdh
+            q = wintypes.HANDLE()
+            if self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+                return
+            self.q = q
+            for k, path in self.PATHS.items():
+                h = wintypes.HANDLE()
+                if self.pdh.PdhAddEnglishCounterW(q, path, 0, ctypes.byref(h)) == 0:
+                    self.c[k] = h
+            self.pdh.PdhCollectQueryData(q)   # rate counters need a first sample
+            self.ok = bool(self.c)
+        except Exception:  # noqa: BLE001 -- a missing reading never stops the watch
+            self.ok = False
+
+    def _values(self, h):
+        ct = self.ct
+        size, n = ct.c_ulong(0), ct.c_ulong(0)
+        r = self.pdh.PdhGetFormattedCounterArrayW(h, self.FMT, ct.byref(size), ct.byref(n), None)
+        if (r & 0xFFFFFFFF) != self.MORE_DATA or not size.value:
+            return []
+        buf = (ct.c_byte * size.value)()
+        if self.pdh.PdhGetFormattedCounterArrayW(h, self.FMT, ct.byref(size), ct.byref(n), buf) != 0:
+            return []
+        items = ct.cast(buf, ct.POINTER(_PdhItem * n.value)).contents
+        return [it.v.d for it in items if it.v.CStatus in (0, 1)        # valid / new data only
+                and it.v.d == it.v.d and abs(it.v.d) < 1e9]                # never NaN or absurd (cold review)
+
+    def read(self):
+        out = {}
+        if not self.ok:
+            return out
+        try:
+            if self.pdh.PdhCollectQueryData(self.q) != 0:
+                return out
+            for k, h in self.c.items():
+                vals = self._values(h)
+                if not vals:
+                    continue
+                if k == "cpu_perf":
+                    out["cpu_perf"] = round(vals[0], 1)
+                elif k == "zone_k":
+                    out["zone_temp"] = round(max(vals) - 273.15, 1)
+                else:
+                    out["passive_limit"] = round(min(vals), 1)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+
+_PDH_ONE = []
+
+
+def _pdh():
+    if not _PDH_ONE:
+        _PDH_ONE.append(PdhReader())
+    return _PDH_ONE[0]
+
+
+class Baseline:
+    """[A2 HONEST DANGER] This PC's own normal for a 0-100 % reading: a 101-bin histogram, decayed by
+    6/7 once a day (about a week of memory), saved every 10 min. Tiny and cheap: no history kept."""
+    METRICS = ("ram", "vram")
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.h = {m: [0.0] * 101 for m in self.METRICS}
+        self.day = datetime.now().strftime("%Y-%m-%d")
+        self.saved_at = time.time()   # first save after 10 min, never at start-up
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8")) if self.path else {}
+            for m in self.METRICS:
+                if isinstance(d.get(m), list) and len(d[m]) == 101:
+                    self.h[m] = [float(x) for x in d[m]]
+            self.day = d.get("day", self.day)
+        except Exception:  # noqa: BLE001 -- no file or a bad one = start fresh
+            pass
+
+    def add(self, s, today=None):
+        today = today or datetime.now().strftime("%Y-%m-%d")
+        if today != self.day:
+            for m in self.METRICS:
+                self.h[m] = [x * 6 / 7 for x in self.h[m]]
+            self.day = today
+        for m in self.METRICS:
+            v = s.get(m)
+            if isinstance(v, (int, float)):
+                self.h[m][max(0, min(100, int(v)))] += 1
+
+    def count(self, m):
+        return sum(self.h[m])
+
+    def p95(self, m, min_n):
+        n = self.count(m)
+        if n < min_n:
+            return None
+        run = 0.0
+        for i, x in enumerate(self.h[m]):
+            run += x
+            if run >= 0.95 * n:
+                return float(i)
+        return 100.0
+
+    def maybe_save(self, now=None, every=600):
+        now = now or time.time()
+        if not self.path or now - self.saved_at < every:
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(self.h, day=self.day)), encoding="utf-8")
+            os.replace(tmp, self.path)
+            self.saved_at = now
+            return True
+        except OSError:
+            return False
+
+
+class AlertGate:
+    """[A2 HONEST DANGER] One alert per episode. A condition (keyed by its first word: RAM, VRAM, Commit,
+    GPU, CPU) speaks when it starts, may remind ONCE after alert_reminder_seconds, and is forgotten when it
+    clears. -> decide() returns (danger alerts to speak, busy alerts to note)."""
+
+    def __init__(self, reminder=3600):
+        self.reminder = reminder
+        self.active = {}
+        self.counts = {"danger": 0, "busy": 0}
+
+    def decide(self, alerts, now):
+        speak, note, seen = [], [], set()
+        for lvl, msg in alerts:
+            key = msg.split()[0]
+            seen.add(key)
+            ep = self.active.get(key)
+            if ep is None:
+                self.active[key] = {"first": now, "reminded": False}
+                (speak if lvl == "DANGER" else note).append((lvl, msg))
+                self.counts["danger" if lvl == "DANGER" else "busy"] += 1
+            elif not ep["reminded"] and now - ep["first"] >= self.reminder:
+                ep["reminded"] = True
+                (speak if lvl == "DANGER" else note).append((lvl, msg + " (still, after %d min)" % (self.reminder // 60)))
+        for key in list(self.active):
+            if key not in seen:
+                del self.active[key]
+        return speak, note
+
+
+def _busy_note(note, state):
+    """[A2] One quiet line per busy episode in sentinel_busy.log (no ping, no pop-up, no black box)."""
+    try:
+        BUSY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(BUSY_LOG, "a", encoding="utf-8") as f:
+            for lvl, msg in note:
+                f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {lvl} {msg} | {state}\n")
+    except OSError:
+        pass
+
+
 FLIGHT_LOG = ROOT / "app" / "data" / "sentinel_readings.csv"
+BASELINE_FILE = ROOT / "app" / "data" / "sentinel_baseline.json"
+BUSY_LOG = ROOT / "app" / "data" / "sentinel_busy.log"
 _FLIGHT_KEYS = ["t", "cpu", "cpu_temp", "ram", "ram_used_gb",
-                "gpu_temp", "gpu_load", "vram", "vram_used_gb"]
+                "gpu_temp", "gpu_load", "vram", "vram_used_gb", "commit",
+                "cpu_perf", "passive_limit", "zone_temp"]
+_FLIGHT_HEADER_OK = [False]
 
 
 def _flight_record(s):
@@ -235,6 +528,13 @@ def _flight_record(s):
         FLIGHT_LOG.parent.mkdir(parents=True, exist_ok=True)
         if FLIGHT_LOG.exists() and FLIGHT_LOG.stat().st_size > 5_000_000:
             FLIGHT_LOG.replace(FLIGHT_LOG.with_suffix(".csv.1"))
+        if not _FLIGHT_HEADER_OK[0] and FLIGHT_LOG.exists():
+            # [A2] a new column must never land under an old header: rotate once if the header differs
+            with open(FLIGHT_LOG, encoding="utf-8") as f:
+                head = f.readline().strip()
+            if head != "date," + ",".join(_FLIGHT_KEYS):
+                FLIGHT_LOG.replace(FLIGHT_LOG.with_suffix(".csv.1"))
+        _FLIGHT_HEADER_OK[0] = True
         fresh = not FLIGHT_LOG.exists()
         with open(FLIGHT_LOG, "a", encoding="utf-8", newline="") as f:
             if fresh:
@@ -243,6 +543,261 @@ def _flight_record(s):
                     ",".join(str(s.get(k, "")) for k in _FLIGHT_KEYS) + "\n")
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------
+# [v470t BEAT] The heartbeat: proof the watch is turning (T3, step 1b).
+# Jul 28 2026 cost two days of no readings under a green orb. So the watch
+# writes one small file every HEARTBEAT_EVERY seconds from INSIDE its loop:
+# a loop that stops, hangs or dies stops the beat too, and Lkey's
+# sentinel_watch (WSL, every 15 min) says so out loud. The file is
+# %LOCALAPPDATA%\Lkey\Sentinel\heartbeat.json: outside OneDrive (a beat
+# every 30 s never syncs), and the same place whichever folder the kit runs
+# from. It holds no secrets: times, counts, the running code's md5, and a
+# fault's type and first words, with anything shaped like a key hidden.
+# ---------------------------------------------------------------
+import re as _re
+import threading as _threading
+
+HEARTBEAT_EVERY = 30          # seconds between beats; the loop itself polls every few seconds
+_BEAT_LOCK = _threading.Lock()
+_BEAT = {"started": None, "passes": 0, "restarts": 0, "last_error": "", "last_error_at": 0.0,
+         "at": 0.0, "state": None}
+_KEYISH = _re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}|[A-Za-z0-9_-]{32,}")
+
+
+def _hide_keys(text):
+    """Anything shaped like a key or a token, hidden: a fault's words can carry one (a URL, say)."""
+    return _KEYISH.sub("[hidden]", str(text))
+
+
+def _code_print():
+    """md5 (first 8) of the code that is running, read once at start, before a staged update can swap
+    the file on disk: the beat says WHICH code beats."""
+    try:
+        import hashlib
+        return hashlib.md5(Path(__file__).read_bytes(), usedforsecurity=False).hexdigest()[:8]
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def _kit_version():
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip()[:20] or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+_BEAT["code"], _BEAT["version"] = _code_print(), _kit_version()
+
+
+def beat_path():
+    """Where the beat lives: LOCALAPPDATA/Lkey/Sentinel/heartbeat.json. On Windows without the
+    variable, ~/AppData/Local stands in; anywhere else without it, app/data."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base and os.name == "nt":
+        base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    if base:
+        return Path(base) / "Lkey" / "Sentinel" / "heartbeat.json"
+    return ROOT / "app" / "data" / "sentinel_heartbeat.json"
+
+
+def beat(state="watching", fault=None, force=False):
+    """Write the beat. state: watching, restarting or stopped. fault: what stopped the watch (it is
+    counted as a restart). A watching beat comes at most every HEARTBEAT_EVERY s; a forced beat, a
+    fault or a new state is written at once. Atomic: a reader never sees half a file. Never raises;
+    -> True when written."""
+    try:
+        with _BEAT_LOCK:
+            now = time.time()
+            if fault is not None:
+                _BEAT["restarts"] += 1
+                _BEAT["last_error"] = _hide_keys("%s: %s" % (type(fault).__name__, fault))[:160]
+                _BEAT["last_error_at"] = now
+            if _BEAT["started"] is None:
+                _BEAT["started"] = now
+            if (not force and fault is None and state == _BEAT["state"]
+                    and now - _BEAT["at"] < HEARTBEAT_EVERY):
+                return False
+            rec = {"who": "lkey_sentinel", "state": state, "ts": round(now, 1),
+                   "local": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "pid": os.getpid(), "started": round(_BEAT["started"], 1),
+                   "passes": _BEAT["passes"], "restarts": _BEAT["restarts"],
+                   "last_error": _BEAT["last_error"], "last_error_at": round(_BEAT["last_error_at"], 1),
+                   "every": HEARTBEAT_EVERY, "code": _BEAT["code"], "version": _BEAT["version"]}
+            p = beat_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(rec), encoding="utf-8")
+            os.replace(tmp, p)
+            changed = state != _BEAT["state"] or fault is not None
+            _BEAT["at"], _BEAT["state"] = now, state
+        if changed:                         # [1.9.5 I22] outside the lock: the life log never holds the beat up
+            life_log(state, error=rec["last_error"] if fault is not None else "",
+                     passes=rec["passes"], restarts=rec["restarts"])
+        return True
+    except Exception:  # noqa: BLE001 -- a beat that can't be written must never stop the watch
+        return False
+
+
+# ---------------------------------------------------------------
+# [1.9.5 I22] The life log: WHY Sentinel stopped, kept. Dec 8 2026 04:17 Sentinel went silent and the
+# heartbeat (which overwrites itself) could not say why. Every start, state change, fault, crash, hang
+# and exit lands here as one line, beside the beat (LOCALAPPDATA/Lkey/Sentinel/life.log), ~200 KB then
+# one rotation. Keys hidden; never raises.
+# ---------------------------------------------------------------
+LIFE_CAP = 200_000
+
+
+def life_path():
+    return beat_path().with_name("life.log")
+
+
+def life_log(event, **kv):
+    try:
+        p = life_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > LIFE_CAP:
+            os.replace(p, p.with_name("life.log.1"))
+        bits = " ".join("%s=%s" % (k, _hide_keys(v).replace("\n", " | ")[:600]) for k, v in kv.items() if v != "")
+        line = "%s pid=%d v=%s code=%s %s %s\n" % (datetime.now().astimezone().isoformat(timespec="seconds"),
+                                                     os.getpid(), _BEAT.get("version"), _BEAT.get("code"),
+                                                     event, bits)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line)
+        return True
+    except Exception:  # noqa: BLE001 -- the log must never stop Sentinel
+        return False
+
+
+def _all_stacks(limit=12):
+    """Where every thread is right now: the one fact a hang needs."""
+    import traceback
+    names = {t.ident: t.name for t in _threading.enumerate()}
+    out = []
+    for tid, frame in sys._current_frames().items():
+        st = traceback.format_stack(frame)[-limit:]
+        out.append("[%s] %s" % (names.get(tid, tid), " <- ".join(x.strip().replace("\n", " ") for x in reversed(st))))
+    return " || ".join(out)
+
+
+def install_crash_hooks():
+    """[1.9.5 I22] An uncaught crash in any thread, and the process exit, are written down."""
+    import atexit
+    import traceback
+    old = sys.excepthook
+
+    def _hook(t, e, tb):
+        life_log("crash", error="%s: %s" % (t.__name__, e), where=" <- ".join(
+            x.strip().replace("\n", " ") for x in reversed(traceback.format_tb(tb)[-8:])))
+        try:
+            old(t, e, tb)
+        except Exception:  # noqa: BLE001
+            pass
+    sys.excepthook = _hook
+
+    def _thook(a):
+        life_log("thread_crash", thread=getattr(a.thread, "name", "?"),
+                 error="%s: %s" % (a.exc_type.__name__, a.exc_value), where=" <- ".join(
+                     x.strip().replace("\n", " ") for x in reversed(traceback.format_tb(a.exc_traceback)[-8:])))
+    _threading.excepthook = _thook
+    atexit.register(lambda: life_log("exit", last_state=_BEAT.get("state"), passes=_BEAT.get("passes")))
+
+
+# ---------------------------------------------------------------
+# [1.9.5 HANG GUARD] A watch that FREEZES (a driver call that never returns) is not a crash, so the
+# supervisor never sees it: the beat goes quiet, the orb stays green, and the single-instance mutex
+# blocks every relaunch. Likely what happened Dec 8 04:17-07:27. A small thread checks that passes
+# keep coming; after HANG_AFTER s without one it writes where every thread was stuck, marks the beat
+# "hung" and ends the process, so the mutex frees and the watchdog (or the next login) starts a fresh
+# Sentinel. A PC that slept is recognised (the guard's own tick jumps) and is not called a hang.
+# ---------------------------------------------------------------
+HANG_AFTER = 180
+HANG_TICK = 30
+
+
+def hang_guard(steps=None, clock=time.time, nap=None, die=None, hang_after=None, tick=None):
+    """-> "stopped" | "hung" | "ok" (after `steps` checks, for the poles). Runs forever in Sentinel."""
+    nap = nap or time.sleep
+    die = die or (lambda code: os._exit(code))
+    hang_after = hang_after or HANG_AFTER
+    tick = tick or HANG_TICK
+    last_tick = clock()
+    done = 0
+    while steps is None or done < steps:
+        done += 1
+        nap(tick)
+        now = clock()
+        slept = now - last_tick > 3 * tick
+        last_tick = now
+        if _BEAT.get("state") == "stopped":
+            return "stopped"
+        if slept:                                     # sleep, hibernate or a starved process: rebase, no verdict
+            _BEAT["alive_at"] = now
+            continue
+        alive = max(_BEAT.get("last_pass_at") or 0, _BEAT.get("alive_at") or 0) or now
+        if now - alive > hang_after:
+            gap = int(now - alive)
+            life_log("hang", seconds=gap, stacks=_all_stacks())
+            beat("hung", fault=RuntimeError("no watch pass for %ds: frozen, restarting Sentinel" % gap), force=True)
+            die(3)
+            return "hung"
+    return "ok"
+
+
+def start_hang_guard():
+    _BEAT["alive_at"] = time.time()
+    t = _threading.Thread(target=hang_guard, name="hang_guard", daemon=True)
+    t.start()
+    return t
+
+
+# ---------------------------------------------------------------
+# [1.9.5 I23] The watchdog: `lkey_sentinel.py --watchdog`, run by a Windows scheduled task every 10 min
+# (this user only). It starts Sentinel when it is dead, and ONLY then: a hand-quit ("stopped") is
+# respected, a fresh beat means alive. One decision, written to the life log.
+# ---------------------------------------------------------------
+WATCHDOG_STALE = 180
+
+
+def watchdog_decision(b, now):
+    """b = the heartbeat dict (or None). -> (start?, why)."""
+    if not isinstance(b, dict) or "ts" not in b:
+        return True, "no heartbeat yet"
+    st = b.get("state")
+    if st == "stopped":
+        return False, "quit by hand: left alone"
+    try:
+        age = now - float(b["ts"])
+    except (TypeError, ValueError):
+        return True, "heartbeat unreadable"
+    if st == "hung":
+        return True, "it froze and closed itself"
+    if age > WATCHDOG_STALE:
+        return True, "heartbeat %ds old (state %s)" % (int(age), st)
+    return False, "alive (beat %ds ago)" % int(age)
+
+
+def run_watchdog(popen=None, now=None):
+    import subprocess
+    try:
+        b = json.loads(beat_path().read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        b = None
+    go, why = watchdog_decision(b, time.time() if now is None else now)
+    if go:
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe") if exe.name.lower() == "python.exe" else exe
+        cmd = [str(pyw if pyw.exists() else exe), str(Path(__file__).resolve()), "--tray"]
+        try:
+            (popen or subprocess.Popen)(cmd, cwd=str(ROOT), close_fds=True,
+                                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+            life_log("watchdog_start", why=why)
+        except Exception as e:  # noqa: BLE001
+            life_log("watchdog_failed", why=why, error=e)
+    else:
+        life_log("watchdog_ok", why=why) if "quit by hand" in why else None
+    return go, why
 
 
 _BREACH_STREAK = {}
@@ -286,8 +841,13 @@ def beacon_state():
     return _BEACON["state"]
 
 
-def evaluate(s, cfg):
+def evaluate(s, cfg, base=None):
     """Return list of (level, message) warnings for this sample.
+
+    [A2 HONEST DANGER] DANGER (red) only for what precedes failure: Windows commit charge near its
+    limit, GPU or CPU temperature at its limit. RAM % and VRAM % are BUSY (amber): a full GPU or RAM
+    is normal for a game or a local AI model. With a Baseline, BUSY only fires above this PC's own
+    95th percentile + busy_margin, so an always-busy PC stays calm.
 
     HONEST ALERT: a condition must hold for cfg['sustain_samples']
     consecutive readings before it may speak. Single-sample blips are
@@ -297,24 +857,51 @@ def evaluate(s, cfg):
     need = int(cfg.get("sustain_samples", 3))
     poll = int(cfg.get("poll_seconds", 5))
 
-    def chk(key, limit, label, unit="°C", extra=""):
+    def chk(key, limit, label, unit="°C", extra="", level="DANGER"):
         v = s.get(key)
         breach = isinstance(v, (int, float)) and v >= limit
         streak = (_BREACH_STREAK.get(key, 0) + 1) if breach else 0
         _BREACH_STREAK[key] = streak
         if breach and streak >= need:
-            alerts.append(("DANGER",
+            alerts.append((level,
                            f"{label} {v}{unit} ≥ {limit}{unit}{extra} — held {streak * poll}s"))
+
+    def busy_limit(key, warn):
+        if base is None:
+            return warn
+        p = base.p95(key, int(cfg.get("baseline_min_samples", 2000)))
+        return warn if p is None else max(warn, min(99.5, p + float(cfg.get("busy_margin", 3))))
 
     vram_extra = ""
     if "vram_used_gb" in s and "vram_total_gb" in s:
         vram_extra = f" ({s['vram_used_gb']}/{s['vram_total_gb']} GB)"
     ram_extra = f" ({s.get('ram_used_gb', '?')} GB used)" if "ram_used_gb" in s else ""
 
+    commit_extra = (f" ({s.get('commit_gb', '?')}/{s.get('commit_limit_gb', '?')} GB)"
+                    if "commit_gb" in s else "")
     chk("gpu_temp", cfg["gpu_temp_warn"], "GPU temp")
     chk("cpu_temp", cfg["cpu_temp_warn"], "CPU temp")
-    chk("ram", cfg["ram_percent_warn"], "RAM", "%", ram_extra)
-    chk("vram", cfg["vram_percent_warn"], "VRAM", "%", vram_extra)
+    chk("commit", float(cfg.get("commit_danger_pct", 95)), "Commit", "%", commit_extra)
+    # [A3 HEAT] Windows itself slowing the CPU for heat = red; busy-but-slow = amber (heat OR power limit)
+    pl = s.get("passive_limit")
+    if isinstance(pl, (int, float)):
+        thr = {"heat_throttle": round(100 - pl, 1)}
+        v_ok = thr["heat_throttle"] >= float(cfg.get("heat_throttle_min", 1))
+        st = (_BREACH_STREAK.get("heat_throttle", 0) + 1) if v_ok else 0
+        _BREACH_STREAK["heat_throttle"] = st
+        if v_ok and st >= need:
+            alerts.append(("DANGER", f"CPU heat-throttle: Windows is limiting the CPU to {pl}% to cool it "
+                                     f"— held {st * poll}s"))
+    busy, perf = s.get("cpu"), s.get("cpu_perf")
+    if isinstance(busy, (int, float)) and isinstance(perf, (int, float)):
+        slow = busy >= float(cfg.get("slow_busy_pct", 85)) and perf < float(cfg.get("slow_perf_pct", 85))
+        st = (_BREACH_STREAK.get("slow_load", 0) + 1) if slow else 0
+        _BREACH_STREAK["slow_load"] = st
+        if slow and st >= int(cfg.get("slow_load_samples", 12)):
+            alerts.append(("BUSY", f"CPU slowing under load: {busy}% busy at {perf}% of rated speed "
+                                   f"(heat or a power limit) — held {st * poll}s"))
+    chk("ram", busy_limit("ram", cfg["ram_percent_warn"]), "RAM", "%", ram_extra, level="BUSY")
+    chk("vram", busy_limit("vram", cfg["vram_percent_warn"]), "VRAM", "%", vram_extra, level="BUSY")
     return alerts
 
 
@@ -489,18 +1076,21 @@ def detect_crashes(prev_procs, now_procs, vitals_ring, say, notify_telegram=True
             _log_crash(name, "?", "", vitals_ring, False)
 
 
-def watch(cfg, notify=None, stop=lambda: False):
+def watch(cfg, notify=None, stop=lambda: False, announce=True):
     import socket
     ring = []
+    beat("watching", force=True)      # [v470t BEAT] the first beat: alive before the first pass
     machine_name = machine_label()  # friendly name from .env, else hostname
     say = notify or (lambda m: print(m))
     say(f"🛡️ Sentinel online ({machine_name}) — gentle watch every {cfg['poll_seconds']}s. "
         "Warns before trouble; pings Telegram on danger; logs a black box.")
-    if send_telegram(f"🛡️ Sentinel is now watching {machine_name}. "
-                     "You'll get a message here if anything gets dangerous."):
+    # [v470t BEAT] the startup ping goes once per start, never once per restart: a fault that
+    # repeats must not ping the phone every 2 min (the beat carries it, and Lkey says it).
+    if announce and send_telegram(f"🛡️ Sentinel is now watching {machine_name}. "
+                                  "You'll get a message here if anything gets dangerous."):
         say("   📡 Telegram link confirmed — startup ping sent to you.")
-    last_alert = 0
-    last_alert_sig = ""
+    gate = AlertGate(int(cfg.get("alert_reminder_seconds", 3600)))   # [A2] one alert per episode
+    base = Baseline(BASELINE_FILE)                                   # [A2] this PC's own normal
     prev_procs = _running_procs()   # baseline for crash detection
     while not stop():
         s = sample()
@@ -513,43 +1103,76 @@ def watch(cfg, notify=None, stop=lambda: False):
         except Exception:
             pass
         prev_procs = now_procs
-        alerts = evaluate(s, cfg)
+        alerts = evaluate(s, cfg, base)
+        base.add(s)
+        base.maybe_save()
+        danger = [a for a in alerts if a[0] == "DANGER"]
         # [BEACON] turn the streak machinery into colour truth
         _BEACON["sample"] = s
         _BEACON["flash_secs"] = float(cfg.get("event_flash_seconds", 6))
         _need_b = int(cfg.get("sustain_samples", 3))
-        if alerts:
+        if danger:
             beacon_set("red")
-        elif any(0 < v < _need_b for v in _BREACH_STREAK.values()):
+        elif alerts or any(0 < v < _need_b for v in _BREACH_STREAK.values()):
             beacon_set("yellow")
         else:
             beacon_set("green")
-        if alerts:
-            now = time.time()
-            # signature of WHICH conditions are firing (e.g. "VRAM;RAM")
-            sig = ";".join(sorted(lvl_msg[1].split()[0] for lvl_msg in alerts))
-            # only alert if: it's a NEW/changed condition, OR the cooldown passed
-            # (sustained conditions like gaming warn ONCE, not every 20s)
-            cooldown = cfg.get("alert_cooldown_seconds", 600)  # 10 min default
-            new_condition = (sig != last_alert_sig)
-            if new_condition or (now - last_alert > cooldown):
-                for lvl, msg in alerts:
-                    say(f"⚠️ {msg} — save your game / expect instability")
-                write_blackbox(ring, alerts)
-                summary = "; ".join(m for _, m in alerts)
-                try:
-                    hogs = memory_hogs(top=5)
-                except Exception:
-                    hogs = []
-                hog_line = ("\nTop memory: " + ", ".join(hogs)) if hogs else ""
-                if send_telegram(f"🛡️ LKEY SENTINEL — {machine_name}\n"
-                                 f"⚠️ {summary}\nState: {fmt(s)}{hog_line}"):
-                    say("   📡 Telegram alert sent (with memory report).")
-                last_alert = now
-                last_alert_sig = sig
-        else:
-            last_alert_sig = ""   # conditions cleared — reset so it can warn again
+        speak, note = gate.decide(alerts, time.time())
+        if note:
+            _busy_note(note, fmt(s))       # [A2] busy = one quiet log line per episode, no ping
+        if speak:
+            for lvl, msg in speak:
+                say(f"⚠️ {msg} — save your work / expect instability")
+            write_blackbox(ring, speak)
+            summary = "; ".join(m for _, m in speak)
+            try:
+                hogs = memory_hogs(top=5)
+            except Exception:
+                hogs = []
+            hog_line = ("\nTop memory: " + ", ".join(hogs)) if hogs else ""
+            if send_telegram(f"🛡️ LKEY SENTINEL — {machine_name}\n"
+                             f"⚠️ {summary}\nState: {fmt(s)}{hog_line}"):
+                say("   📡 Telegram alert sent (with memory report).")
+        _BEAT["passes"] += 1             # [v470t BEAT] a pass that reached its end ...
+        _BEAT["last_pass_at"] = time.time()   # [1.9.5 HANG GUARD] ... and when
+        beat("watching")                 # ... and the beat: one small file every HEARTBEAT_EVERY s
         time.sleep(max(2, int(cfg["poll_seconds"])))
+
+
+def supervise(cfg, report, stopped, run=None, nap=None):
+    """[WATCH_SUPERVISOR] + [v470t BEAT] The guarded loop, at module level so its poles reach it;
+    the tray's watch thread and the console both run it. watch() reads nvidia-smi, psutil and WMI,
+    and any of them can throw after a driver reset or a Windows update: ONE throw used to unwind the
+    whole loop and end the watch while the orb stayed green (Jul 28 2026, 23:29:09: two days of no
+    readings). Running-but-mute is worse than crashed. So: catch everything, say so where Sentinel
+    reports, write it into the beat (Lkey reads it), and start the watch again, backing off 15 s,
+    30 s ... 2 min, never giving up. A clean return counts as a fault too: watch() only ends through
+    stop. The startup ping goes on the first start only. -> "stopped" once asked to stop."""
+    run = run or watch
+    nap = nap or time.sleep
+    back, first = 15, True
+    while not stopped():
+        try:
+            run(cfg, notify=report, stop=stopped, announce=first)
+            if stopped():
+                return "stopped"                      # asked to stop: a clean end
+            fault = RuntimeError("the watch ended on its own")
+        except Exception as e:  # noqa: BLE001 -- catching everything is this guard's whole job
+            fault = e
+        first = False
+        beat("restarting", fault=fault, force=True)
+        try:
+            report(f"\u26a0\ufe0f Sentinel: the watch stopped ({type(fault).__name__}: "
+                   f"{_hide_keys(fault)[:120]}) \u2014 restarting in {back}s.")
+        except Exception:  # noqa: BLE001
+            pass
+        for _ in range(back):                         # stays responsive to stop
+            if stopped():
+                return "stopped"
+            _BEAT["alive_at"] = time.time()           # [1.9.5] backing off is alive, not hung
+            nap(1)
+        back = min(back * 2, 120)                     # back off, but never give up
+    return "stopped"
 
 
 NEVER_TOUCH = [
@@ -1036,7 +1659,7 @@ def _heal_shortcut():
             "$s.IconLocation='" + str(ico) + ",0';"
             "$s.Save()"
         )
-        _sp.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+        _sp.run([_sys_exe("WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
                 capture_output=True, timeout=25)
     except Exception:
         pass
@@ -1260,7 +1883,7 @@ def run_tray(cfg):
                 report(f"\U0001f4f8 Saved: {os.path.basename(fname)}")
                 try:   # reveal in Explorer with the new file selected
                     subprocess.Popen(
-                        ["explorer", "/select,", os.path.normpath(fname)])
+                        [_win_exe("explorer.exe"), "/select,", os.path.normpath(fname)])
                 except Exception:
                     pass
                 if send_telegram_photo(fname,
@@ -1280,7 +1903,7 @@ def run_tray(cfg):
             if hasattr(_os, "startfile"):
                 _os.startfile(d)
             else:
-                _sp.Popen(["explorer.exe", d])
+                _sp.Popen([_win_exe("explorer.exe"), d])
         except Exception as _e:
             report(f"Could not open captures: {_e}")
 
@@ -1291,6 +1914,14 @@ def run_tray(cfg):
             except Exception as _e:
                 report(f"Free memory failed: {_e}")
         threading.Thread(target=_do, daemon=True).start()
+
+    def act_toggle_auto_update():      # [1.10 EASY SETTINGS]
+        on = not cfg.get("auto_update", True)
+        save_setting(cfg, "auto_update", on)
+        report("\U0001f504 Automatic updates are now " + ("ON. Sentinel will keep itself up to date." if on
+               else "OFF. Press 'Check for updates' whenever you want one."))
+        if on:
+            act_check_updates()
 
     def act_check_updates():
         def _do():
@@ -1312,13 +1943,6 @@ def run_tray(cfg):
                 report(f"Doctor failed: {_e}")
         threading.Thread(target=_do, daemon=True).start()
 
-    def act_toggle_auto_update():
-        on = not cfg.get("auto_update", True)
-        save_setting(cfg, "auto_update", on)
-        report("\U0001f504 Automatic updates are now " + ("ON. Sentinel will keep itself up to date." if on else "OFF. Press 'Check for updates' when you want one."))
-        if on:
-            act_check_updates()
-
     actions = {
         "\U0001fa7a What's wrong?": act_doctor,
         "\U0001f4f8 Screenshot": act_screenshot,
@@ -1331,6 +1955,7 @@ def run_tray(cfg):
     def _quit(icon, item):
         state["stop"] = True
         state["panel_alive"] = False
+        beat("stopped", force=True)     # [v470t BEAT] quit by hand: said, so Lkey never reads it as a death
         icon.stop()
 
     def _show_panel(icon=None, item=None):
@@ -1342,7 +1967,7 @@ def run_tray(cfg):
     # source of truth, change once, both surfaces update.
     _menu_items = [pystray.MenuItem("Show Panel", _show_panel, default=True)]
     for _lbl, _fn in actions.items():
-        if _fn is act_toggle_auto_update:   # tray shows a tick when it's on
+        if _fn is act_toggle_auto_update:   # [1.10] the tray shows a tick when it's on
             _menu_items.append(pystray.MenuItem("Auto updates", lambda *a: act_toggle_auto_update(),
                                                 checked=lambda item: bool(cfg.get("auto_update", True))))
             continue
@@ -1377,39 +2002,10 @@ def run_tray(cfg):
             time.sleep(0.12 if animate else 0.5)
 
     def _watch():
-        # [WATCH_SUPERVISOR] This thread had NO guard. sample() reads nvidia-smi,
-        # psutil and WMI - any of which can throw after a driver reset or a
-        # Windows update - and ONE throw unwound the entire `while not stop()`
-        # loop, ending the thread while _animate kept drawing a healthy green
-        # icon over a dead monitor. That is exactly what happened on 2026-07-28
-        # at 23:29:09, the second Windows Update restarted the machine: TWO DAYS
-        # of no readings with the tray insisting everything was fine.
-        #
-        # Running-but-mute is worse than crashed. A crashed watchdog is obvious;
-        # a green icon over nothing makes you stop checking.
-        #
-        # So: catch everything, SAY SO through the channel Sentinel already
-        # reports through, and RESTART the watch. An unexpected clean return
-        # counts as a fault too - watch() should only ever end via stop().
-        _back = 15
-        while not state["stop"]:
-            try:
-                watch(cfg, notify=report, stop=lambda: state["stop"])
-                __ORIGINAL_CALL__
-                if state["stop"]:
-                    return                     # asked to stop: clean exit
-                report("\u26a0\ufe0f Sentinel: the watch ended on its own \u2014 restarting it.")
-            except Exception as _e:
-                try:
-                    report(f"\u26a0\ufe0f Sentinel: the watch stopped ({type(_e).__name__}: "
-                           f"{str(_e)[:120]}) \u2014 restarting in {_back}s.")
-                except Exception:
-                    pass
-            for _ in range(_back):             # stays responsive to stop()
-                if state["stop"]:
-                    return
-                time.sleep(1)
-            _back = min(_back * 2, 120)        # back off, but never give up
+        # [WATCH_SUPERVISOR] lives in supervise() now (module level, with its poles): the tray and
+        # the console run the same guarded loop. [v470t BEAT] The body that stood here carried a
+        # stray placeholder line from an older splice; it went with it.
+        supervise(cfg, report, lambda: state["stop"])
     threading.Thread(target=_watch, daemon=True).start()
     threading.Thread(target=_animate, daemon=True).start()
     icon.run()                            # must own the main thread on Windows
@@ -1449,35 +2045,9 @@ def _single_instance_guard():
     return True
 
 
-def _auto_update_loop(cfg, first_wait=90):
-    """[AUTO UPDATE] Quietly check for a newer Sentinel soon after start, then
-    every auto_update_hours. Uses the same safe updater as the Check button:
-    newer versions only, must compile, staged and applied at the NEXT start,
-    old version backed up. Offline or up to date = silent. Logs to update_log.txt."""
-    import time as _t
-    log = CFG.parent / "update_log.txt"
-    def note(m):
-        if "up to date" in m or "skipped" in m:
-            return
-        try:
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with open(log, "a", encoding="utf-8") as f:
-                f.write(f"{datetime.now():%Y-%m-%d %H:%M} {m}\n")
-        except OSError:
-            pass
-        print(m)
-    _t.sleep(first_wait)
-    while True:
-        if cfg.get("auto_update", True):
-            try:
-                from sentinel_updater import check_for_updates
-                check_for_updates(notify=note, apply=True)
-            except Exception as _e:
-                note(f"Auto update check failed: {_e}")
-        _t.sleep(max(1, float(cfg.get("auto_update_hours", 24))) * 3600)
-
-
 def main():
+    if "--selftest" in sys.argv:          # [v470t BEAT] the offline poles: no Windows, no Telegram, no .env
+        sys.exit(0 if selftest() else 1)
     # apply any verified update that was staged on a previous run (safe: nothing
     # is running from the file yet). Never blocks startup if it fails.
     try:
@@ -1498,18 +2068,439 @@ def main():
     if "--doctor" in sys.argv:         # [PERF DOCTOR]
         print(doctor_text(cfg))
         return
+    if "--watchdog" in sys.argv:       # [1.9.5 I23] the scheduled task's call: start only if dead
+        print(run_watchdog()[1])
+        return
     if not _single_instance_guard():   # [SINGLE INSTANCE]
         print("Sentinel is already watching — poked it to show its Panel.")
+        life_log("second_copy_refused", argv=" ".join(sys.argv[1:]))
         return
-    if True:   # [AUTO UPDATE] one instance only, after the guard; the switch is read each round
-        threading.Thread(target=_auto_update_loop, args=(cfg,), daemon=True).start()
+    install_crash_hooks()              # [1.9.5 I22]
+    life_log("start", argv=" ".join(sys.argv[1:]), python=sys.version.split()[0], exe=sys.executable)
+    start_hang_guard()                 # [1.9.5 HANG GUARD]
+    _threading.Thread(target=_auto_update_loop, args=(cfg,), daemon=True).start()   # [1.10 AUTO UPDATE]
     if "--tray" in sys.argv:
         try:
             run_tray(cfg)
             return
         except Exception as e:
             print(f"(tray unavailable: {e} — running in console instead)")
-    watch(cfg)
+    supervise(cfg, print, lambda: False)   # [v470t BEAT] the console watch is guarded too
+
+
+# ---------------------------------------------------------------
+# [v470t BEAT] the poles: python lkey_sentinel.py --selftest
+# Offline, in a temp folder: no Windows, no tray, no Telegram, and never
+# the .env (an audit hook watches every file the poles open).
+# ---------------------------------------------------------------
+def selftest():
+    import hashlib
+    import inspect
+    import shutil
+    import tempfile
+    fails, n, opened = [], [0], []
+
+    def pole(name, ok, why=""):
+        n[0] += 1
+        print(("ok    " if ok else "FAIL  ") + name + (("  -- " + str(why)[:160]) if why and not ok else ""))
+        if not ok:
+            fails.append(name)
+
+    def _audit(event, args):
+        if event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            nm = os.path.basename(os.fsdecode(args[0])).lower()
+            if nm.startswith(".env") or "private" in nm:
+                opened.append(nm)
+    try:
+        sys.addaudithook(_audit)
+    except Exception:  # noqa: BLE001
+        pass
+    g = globals()
+    keep = {k: g[k] for k in ("send_telegram", "machine_label", "sample", "_running_procs", "detect_crashes",
+                              "evaluate", "write_blackbox", "memory_hogs", "HEARTBEAT_EVERY")}
+    keep_beat, keep_sleep, keep_lad = dict(_BEAT), time.sleep, os.environ.get("LOCALAPPDATA")
+    tmp = Path(tempfile.mkdtemp(prefix="sentinel_beat_"))
+    os.environ["LOCALAPPDATA"] = str(tmp)
+    sent, said = [], []
+    try:
+        bp = beat_path()
+        pole("1 [v470t BEAT] the beat lives in LOCALAPPDATA/Lkey/Sentinel/heartbeat.json",
+             bp == tmp / "Lkey" / "Sentinel" / "heartbeat.json", bp)
+
+        def read_beat():
+            return json.loads(bp.read_text(encoding="utf-8"))
+        _BEAT.update(started=None, passes=0, restarts=0, last_error="", last_error_at=0.0, at=0.0, state=None)
+        wrote = beat("watching", force=True)
+        b = read_beat()
+        want = {"who", "state", "ts", "local", "pid", "started", "passes", "restarts", "last_error",
+                "last_error_at", "every", "code", "version"}
+        mine = hashlib.md5(Path(__file__).read_bytes(), usedforsecurity=False).hexdigest()[:8]
+        pole("2 [v470t BEAT] the first beat carries every field, this pid and the running code's md5",
+             wrote and set(b) == want and b["state"] == "watching" and b["pid"] == os.getpid()
+             and b["code"] == mine and abs(b["ts"] - time.time()) < 5, sorted(b))
+        pole("3 [v470t BEAT] a watching beat inside HEARTBEAT_EVERY is skipped: no file churn",
+             beat("watching") is False and read_beat()["ts"] == b["ts"])
+        wrote = beat("restarting", fault=ValueError("driver reset"), force=True)
+        b = read_beat()
+        pole("4 [v470t BEAT] a fault is written at once: restarting, counted, its type and words",
+             wrote and b["state"] == "restarting" and b["restarts"] == 1
+             and b["last_error"] == "ValueError: driver reset" and b["last_error_at"] > 0, b)
+        seen, real_replace = [], os.replace
+
+        def spy(src, dst):
+            seen.append((str(src), str(dst)))
+            return real_replace(src, dst)
+        os.replace = spy
+        try:
+            beat("restarting", fault=ValueError("driver reset"), force=True)
+        finally:
+            os.replace = real_replace
+        tmpf = bp.with_name(bp.name + ".tmp")
+        pole("5 [v470t BEAT] the write is atomic: a whole temp file, then one rename onto the beat",
+             seen == [(str(tmpf), str(bp))] and not tmpf.exists(), seen)
+        fake = "".join(("1234", "56789:", "AA", "q" * 34))     # never whole in this file: Lkey's push gate reads it
+        beat("restarting", fault=OSError("https://api.telegram.org/bot%s/sendMessage failed" % fake), force=True)
+        b = read_beat()
+        pole("6 [v470t BEAT] a key-shaped string in a fault never reaches the beat",
+             fake not in json.dumps(b) and "[hidden]" in b["last_error"], b["last_error"])
+        (tmp / "blocker").write_text("a file where a folder should be", encoding="utf-8")
+        os.environ["LOCALAPPDATA"] = str(tmp / "blocker")
+        try:
+            pole("7 [v470t BEAT] a beat that can't be written says False and never raises",
+                 beat("restarting", fault=ValueError("x"), force=True) is False)
+        except Exception as e:  # noqa: BLE001
+            pole("7 [v470t BEAT] a beat that can't be written says False and never raises", False, e)
+        os.environ["LOCALAPPDATA"] = str(tmp)
+        g.update(send_telegram=lambda text: sent.append(text) or True, machine_label=lambda: "pole-pc",
+                 sample=lambda: {"t": "00:00:00", "cpu": 1.0, "ram": 10.0}, _running_procs=lambda: {},
+                 detect_crashes=lambda *a, **k: None, evaluate=lambda *a, **k: [],
+                 write_blackbox=lambda *a, **k: None, memory_hogs=lambda top=5: [], HEARTBEAT_EVERY=0)
+        time.sleep = lambda s: None
+        _BEAT.update(started=None, passes=0, restarts=0, last_error="", last_error_at=0.0, at=0.0, state=None)
+        bp.unlink()
+
+        def upto(k):
+            laps = [0]
+
+            def stop():
+                laps[0] += 1
+                return _BEAT["passes"] >= k or laps[0] > 40     # a cap: a pole never hangs
+            return stop
+        watch(dict(DEFAULTS), notify=said.append, stop=lambda: True, announce=False)
+        b0 = read_beat() if bp.exists() else {}
+        watch(dict(DEFAULTS), notify=said.append, stop=upto(3), announce=True)
+        b = read_beat()
+        pole("8 [v470t BEAT] watch() beats at its start, before any pass, then from inside its loop once per pass",
+             b0.get("state") == "watching" and b0.get("passes") == 0
+             and b["state"] == "watching" and b["passes"] == 3 and b["restarts"] == 0, (b0, b))
+        pole("9 [v470t BEAT] its first start sends the startup ping, once",
+             len(sent) == 1 and "now watching pole-pc" in sent[0], sent)
+        watch(dict(DEFAULTS), notify=said.append, stop=upto(4), announce=False)
+        pole("10 [v470t BEAT] a restart sends no startup ping: a fault that repeats never floods the phone",
+             len(sent) == 1, sent)
+
+        def runner(script):
+            calls, box = [], {"stop": False}
+
+            def run(cfg, notify, stop, announce):
+                calls.append(announce)
+                step = script[len(calls) - 1] if len(calls) <= len(script) else "stop"
+                if step == "throw":
+                    raise ValueError("driver reset")
+                if step == "stop":
+                    box["stop"] = True
+            return run, calls, box                     # a step "return" is a clean return
+        said.clear()
+        naps = []
+        _BEAT.update(restarts=0, last_error="", last_error_at=0.0)
+        run, calls, box = runner(["throw", "stop"])
+        r = supervise({}, said.append, lambda: box["stop"], run=run, nap=naps.append)
+        b = read_beat()
+        pole("11 [v470t BEAT] a throw restarts the watch: said where Sentinel reports, and written into the beat",
+             r == "stopped" and calls == [True, False] and naps == [1] * 15
+             and any("the watch stopped (ValueError: driver reset)" in s and "restarting in 15s" in s
+                     for s in said)
+             and b["restarts"] == 1 and b["last_error"] == "ValueError: driver reset", (r, calls, len(naps), said))
+        said.clear()
+        run, calls, box = runner(["return", "stop"])
+        supervise({}, said.append, lambda: box["stop"], run=run, nap=lambda s: None)
+        pole("12 [v470t BEAT] a clean return is a fault too: said, and the watch starts again",
+             calls == [True, False] and any("ended on its own" in s for s in said), said)
+        rounds = []
+        run, calls, box = runner(["throw"] * 5 + ["stop"])
+        supervise({}, lambda m: None, lambda: box["stop"], run=run, nap=lambda s: rounds.append(len(calls)))
+        per = [rounds.count(i) for i in range(1, 6)]
+        pole("13 [v470t BEAT] it backs off 15, 30, 60, 120, 120 s, and never gives up",
+             per == [15, 30, 60, 120, 120] and calls == [True, False, False, False, False, False], per)
+        run, calls, box = runner(["throw"] * 9)
+        ticks = []
+
+        def nap3(s):
+            ticks.append(s)
+            if len(ticks) == 3:
+                box["stop"] = True
+        r = supervise({}, lambda m: None, lambda: box["stop"], run=run, nap=nap3)
+        pole("14 [v470t BEAT] a stop during the back-off ends it at once",
+             r == "stopped" and len(ticks) == 3 and len(calls) == 1, (r, ticks, calls))
+        src = inspect.getsource(run_tray)
+        q = src[src.index("def _quit"):]
+        q = q[:q.index("def _show_panel")]
+        pole("15 [v470t BEAT] the tray's watch thread runs the guarded loop, and Quit says so before the orb stops",
+             'supervise(cfg, report, lambda: state["stop"])' in src
+             and 0 <= q.find('beat("stopped", force=True)') < q.find("icon.stop()"))
+        whole = Path(__file__).read_text(encoding="utf-8")
+        pole("16 [v470t BEAT] no stray placeholder line is left in the code",
+             _re.search(r"(?m)^[ \t]*__[A-Z][A-Z_]*__[ \t]*$", whole) is None)
+        pole("17 [v470t BEAT] the console watch runs the guarded loop too",
+             "supervise(cfg, print, lambda: False)" in inspect.getsource(main))
+        beat("stopped", force=True)
+        pole("18 [v470t BEAT] a Quit beat says stopped, so Lkey never reads it as a death",
+             read_beat()["state"] == "stopped")
+        del os.environ["LOCALAPPDATA"]
+        home = (Path(os.path.join(os.path.expanduser("~"), "AppData", "Local")) / "Lkey" / "Sentinel"
+                / "heartbeat.json") if os.name == "nt" else ROOT / "app" / "data" / "sentinel_heartbeat.json"
+        pole("19 [v470t BEAT] with no LOCALAPPDATA: ~/AppData/Local on Windows, app/data elsewhere",
+             beat_path() == home, beat_path())
+    finally:
+        g.update(keep)
+        time.sleep = keep_sleep
+        _BEAT.clear()
+        _BEAT.update(keep_beat)
+        if keep_lad is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = keep_lad
+        shutil.rmtree(tmp, ignore_errors=True)
+    # ---- [A2 HONEST DANGER] poles: red only before failure, busy is amber, one alert per episode
+    keep_streak = dict(_BREACH_STREAK)
+    try:
+        cfg = dict(DEFAULTS)
+        need = int(cfg["sustain_samples"])
+
+        def run_seq(samples, base=None):
+            _BREACH_STREAK.clear()
+            out = []
+            for s_ in samples:
+                out = evaluate(s_, cfg, base)
+            return out
+        full = {"ram": 97.0, "vram": 98.0, "ram_used_gb": 31.0, "vram_used_gb": 7.9, "vram_total_gb": 8.6}
+        a = run_seq([full] * need)
+        pole("21 [A2] full RAM and VRAM alone are BUSY, never DANGER",
+             a and all(l == "BUSY" for l, _ in a) and {m.split()[0] for _, m in a} == {"RAM", "VRAM"}, a)
+        a = run_seq([dict(full, commit=96.5, commit_gb=40.1, commit_limit_gb=41.5)] * need)
+        pole("22 [A2] commit at 96.5% of its limit, held, is DANGER (with GB evidence)",
+             any(l == "DANGER" and m.startswith("Commit") and "40.1/41.5 GB" in m for l, m in a), a)
+        a = run_seq([{"gpu_temp": 90}] * need)
+        pole("23 [A2] an overheating GPU, held, is still DANGER", any(l == "DANGER" and m.startswith("GPU") for l, m in a), a)
+        a = run_seq([{"commit": 99.0}] * (need - 1))
+        pole("24 [A2] a blip shorter than sustain_samples never speaks", a == [], a)
+        b = Baseline(None)
+        for _ in range(3000):
+            b.add({"ram": 96, "vram": 97})
+        a = run_seq([full] * need, b)
+        pole("25 [A2] a PC whose normal is 96-97% stays calm at 97-98% (own 95th percentile + 3)", a == [], a)
+        a = run_seq([dict(full, ram=99.9)] * need, b)
+        pole("26 [A2] ...and goes amber above its own normal", any(m.startswith("RAM") for _, m in a), a)
+        g_ = AlertGate(reminder=3600)
+        sp1, n1 = g_.decide([("DANGER", "Commit 96%"), ("BUSY", "RAM 97%")], 0)
+        sp2, n2 = g_.decide([("DANGER", "Commit 97%"), ("BUSY", "RAM 98%")], 600)
+        sp3, _ = g_.decide([("DANGER", "Commit 97%")], 3700)
+        sp4, _ = g_.decide([("DANGER", "Commit 97%")], 9000)
+        g_.decide([], 9005)
+        sp5, _ = g_.decide([("DANGER", "Commit 96%")], 9010)
+        pole("27 [A2] one alert per episode: speaks at start, silent at 10 min, one reminder at 1 h, then silent; "
+             "a cleared condition can speak again",
+             len(sp1) == 1 and len(n1) == 1 and not sp2 and not n2 and len(sp3) == 1 and "still" in sp3[0][1]
+             and not sp4 and len(sp5) == 1, (sp1, n1, sp2, n2, sp3, sp4, sp5))
+        b2 = Baseline(None)
+        b2.add({"ram": 50}, today="2026-12-01")
+        b2.add({"ram": 50}, today="2026-12-02")
+        pole("28 [A2] the baseline forgets slowly: yesterday counts 6/7 after midnight",
+             abs(b2.count("ram") - (1 * 6 / 7 + 1)) < 1e-9, b2.count("ram"))
+        pole("29 [A2] commit_reading never raises and is None off Windows",
+             (commit_reading() is None) if os.name != "nt" else (commit_reading() is None or len(commit_reading()) == 3))
+        src = inspect.getsource(watch)
+        pole("30 [A2] the watch uses the gate and the baseline, and BUSY never pings Telegram",
+             "gate.decide(" in src and "evaluate(s, cfg, base)" in src and "send_telegram" in src
+             and src.index("if speak:") < src.index("send_telegram(f\"🛡️ LKEY SENTINEL — {machine_name}"), None)
+        # ---- [A3 HEAT] poles: no-driver heat signals
+        a = run_seq([{"passive_limit": 88.0}] * need)
+        pole("32 [A3] Windows passive-cooling the CPU (limit 88%), held, is DANGER",
+             any(l == "DANGER" and m.startswith("CPU heat-throttle") and "88.0%" in m for l, m in a), a)
+        a = run_seq([{"passive_limit": 100.0, "zone_temp": 99.0}] * (need + 5))
+        pole("33 [A3] passive 100% and a hot-looking board zone never alarm (zones are logged only)", a == [], a)
+        slow_n = int(cfg["slow_load_samples"])
+        a = run_seq([{"cpu": 95.0, "cpu_perf": 60.0}] * slow_n)
+        pole("34 [A3] busy 95% at 60% of rated speed for 60 s is amber 'slowing under load', never red",
+             any(l == "BUSY" and m.startswith("CPU slowing under load") for l, m in a)
+             and not any(l == "DANGER" for l, _ in a), a)
+        a = run_seq([{"cpu": 95.0, "cpu_perf": 60.0}] * (slow_n - 1))
+        pole("35 [A3] ...but not before it has held 60 s", a == [], a)
+        a = run_seq([{"cpu": 8.0, "cpu_perf": 29.0}] * (slow_n + 10))
+        pole("36 [A3] idle down-clocking (8% busy at 29% speed, as on his PC 03:09) is normal: silent", a == [], a)
+        a = run_seq([{"cpu": 97.0, "cpu_perf": 171.0}] * (slow_n + 10))
+        pole("37 [A3] busy at turbo speed (171%) is healthy: silent", a == [], a)
+        a = run_seq([{"passive_limit": float("nan"), "cpu": float("nan"), "cpu_perf": float("inf")}] * (slow_n + 5))
+        pole("38b [A3] NaN or infinite counter values never raise and never alarm", a == [], a)
+        rd = PdhReader()
+        pole("38 [A3] the PDH reader never raises; off Windows it is off and reads nothing",
+             (rd.ok is False and rd.read() == {}) if os.name != "nt" else isinstance(rd.read(), dict))
+        src_all = Path(__file__).read_text(encoding="utf-8")
+        pole("39 [A3] Sentinel loads no kernel driver (no WinRing0, no .sys, no service install)",
+             not any(w in src_all for w in ("WinRing0" + "x64.sys", "Create" + "ServiceW", "sc " + "create ")))
+        # behaviour, not text: run the real watch loop with a BUSY-only PC, then a DANGER PC
+        tmp2 = Path(tempfile.mkdtemp(prefix="sentinel_a2_"))
+        keep2 = {k: g[k] for k in ("send_telegram", "machine_label", "sample", "_running_procs", "detect_crashes",
+                                   "evaluate", "write_blackbox", "memory_hogs", "HEARTBEAT_EVERY", "BUSY_LOG",
+                                   "BASELINE_FILE")}
+        keep_sleep2, keep_lad2 = time.sleep, os.environ.get("LOCALAPPDATA")
+        os.environ["LOCALAPPDATA"] = str(tmp2)
+        try:
+            for kind in ("BUSY", "DANGER"):
+                pings, boxes = [], []
+                g.update(send_telegram=lambda text: pings.append(text) or True, machine_label=lambda: "pole-pc",
+                         sample=lambda: {"t": "00:00:00", "ram": 97.0}, _running_procs=lambda: {},
+                         detect_crashes=lambda *a, **k: None,
+                         evaluate=(lambda *a, _k=kind, **k: [(_k, "RAM 97% ≥ 92% — held 15s")]),
+                         write_blackbox=lambda ring, al: boxes.append(al), memory_hogs=lambda top=5: [],
+                         HEARTBEAT_EVERY=0, BUSY_LOG=tmp2 / "busy.log", BASELINE_FILE=tmp2 / "base.json")
+                time.sleep = lambda s_: None
+                cnt = [0]
+
+                def stop5():
+                    cnt[0] += 1
+                    return cnt[0] > 5
+                watch(dict(DEFAULTS), notify=lambda m: None, stop=stop5, announce=False)
+                if kind == "BUSY":
+                    busy_ok = (not pings and not boxes and (tmp2 / "busy.log").exists()
+                               and len((tmp2 / "busy.log").read_text(encoding="utf-8").splitlines()) == 1)
+                else:
+                    danger_ok = len(pings) == 1 and len(boxes) == 1
+            pole("31 [A2] the live loop: 5 busy passes = 0 pings, 0 black boxes, 1 quiet log line; "
+                 "5 danger passes = exactly 1 ping and 1 black box", busy_ok and danger_ok)
+        finally:
+            g.update(keep2)
+            time.sleep = keep_sleep2
+            if keep_lad2 is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = keep_lad2
+            shutil.rmtree(tmp2, ignore_errors=True)
+    finally:
+        _BREACH_STREAK.clear()
+        _BREACH_STREAK.update(keep_streak)
+    # ---- [1.9.5] life log, hang guard, watchdog
+    keep5, keep_lad5 = dict(_BEAT), os.environ.get("LOCALAPPDATA")
+    tmp5 = Path(tempfile.mkdtemp(prefix="sentinel_195_"))
+    os.environ["LOCALAPPDATA"] = str(tmp5)
+    try:
+        lp = life_path()
+        pole("41 [1.9.5 I22] the life log sits beside the beat", lp == beat_path().with_name("life.log"), lp)
+        fake = "123456789:" + "A" * 35
+        life_log("test", error="token %s here" % fake, note="two\nlines")
+        txt = lp.read_text(encoding="utf-8")
+        pole("42 [1.9.5 I22] a life line: one line, event named, keys hidden",
+             txt.count("\n") == 1 and " test " in txt and fake not in txt and "[hidden]" in txt, txt)
+        _BEAT.update(state=None, at=0.0)
+        beat("watching", force=True); beat("watching", force=True)
+        beat("restarting", fault=ValueError("driver reset"), force=True)
+        lines = lp.read_text(encoding="utf-8").splitlines()
+        pole("43 [1.9.5 I22] every state change and fault is logged once (not every beat)",
+             sum(" watching " in l for l in lines) == 1 and any(" restarting " in l and "driver reset" in l for l in lines),
+             lines[-3:])
+        lp.write_text("x" * (LIFE_CAP + 10), encoding="utf-8"); life_log("after_rotate")
+        pole("44 [1.9.5 I22] the life log rotates past its cap",
+             lp.with_name("life.log.1").exists() and lp.stat().st_size < 400, lp.stat().st_size)
+        # hang guard on a fake clock
+        clock = [1000.0]
+        def nap(sec): clock[0] += sec
+        died = []
+        _BEAT.update(state="watching", last_pass_at=1000.0, alive_at=0)
+        def nap_pass(sec):                    # passes keep coming
+            clock[0] += sec; _BEAT["last_pass_at"] = clock[0]
+        r1 = hang_guard(steps=20, clock=lambda: clock[0], nap=nap_pass, die=died.append)
+        _BEAT.update(last_pass_at=clock[0])
+        r2 = hang_guard(steps=20, clock=lambda: clock[0], nap=nap, die=died.append)
+        b = json.loads(beat_path().read_text(encoding="utf-8"))
+        hl = [l for l in lp.read_text(encoding="utf-8").splitlines() if " hang " in l]
+        pole("45 [1.9.5 HANG GUARD] passes coming = no verdict; no pass for 3 min = hang written with stacks, "
+             "beat 'hung', process ends (code 3)",
+             r1 == "ok" and r2 == "hung" and died == [3] and b["state"] == "hung" and hl and "stacks=" in hl[-1]
+             and "hang_guard" in hl[-1], (r1, r2, died, b.get("state")))
+        died.clear(); _BEAT.update(state="watching", last_pass_at=clock[0])
+        def nap_sleep(sec):                   # the PC sleeps for an hour in the middle
+            clock[0] += sec + (3600 if not died and clock[0] % 7 < 1 else 0)
+        jumps = [0]
+        def nap_one_sleep(sec):
+            clock[0] += sec + (3600 if jumps[0] == 1 else 0); jumps[0] += 1
+            _BEAT["last_pass_at"] = clock[0] if jumps[0] not in (2, 3) else _BEAT["last_pass_at"]   # slow to wake
+        r3 = hang_guard(steps=4, clock=lambda: clock[0], nap=nap_one_sleep, die=died.append)
+        _BEAT.update(state="stopped")
+        r4 = hang_guard(steps=20, clock=lambda: clock[0], nap=nap, die=died.append)
+        pole("46 [1.9.5 HANG GUARD] a PC that slept an hour is not a hang; a hand-quit Sentinel is never killed",
+             r3 == "ok" and r4 == "stopped" and not died, (r3, r4, died))
+        _BEAT.update(state="watching", last_pass_at=None, alive_at=clock[0])
+        def nap_backoff(sec):                 # the supervisor backing off keeps alive_at fresh
+            clock[0] += sec; _BEAT["alive_at"] = clock[0]
+        r5 = hang_guard(steps=20, clock=lambda: clock[0], nap=nap_backoff, die=died.append)
+        pole("47 [1.9.5 HANG GUARD] the supervisor's back-off counts as alive", r5 == "ok" and not died, r5)
+        # watchdog decisions
+        now = 10_000.0
+        cases = [(None, True), ({"ts": now - 10, "state": "watching"}, False),
+                 ({"ts": now - 600, "state": "watching"}, True), ({"ts": now - 99999, "state": "stopped"}, False),
+                 ({"ts": now - 5, "state": "hung"}, True), ({"ts": "junk", "state": "watching"}, True), ([], True)]
+        got = [watchdog_decision(b_, now)[0] for b_, _ in cases]
+        pole("48 [1.9.5 I23] watchdog: start only when dead (no beat, stale, hung, junk); never over a hand-quit "
+             "or a fresh beat", got == [w for _, w in cases], got)
+        launched = []
+        beat_path().write_text(json.dumps({"ts": now - 600, "state": "watching"}), encoding="utf-8")
+        go, why = run_watchdog(popen=lambda cmd, **k: launched.append((cmd, k)), now=now)
+        pole("49 [1.9.5 I23] watchdog launches THIS file with --tray in the kit folder, and logs why",
+             go and launched and launched[0][0][-2:] == [str(Path(__file__).resolve()), "--tray"]
+             and launched[0][1].get("cwd") == str(ROOT) and "watchdog_start" in lp.read_text(encoding="utf-8"),
+             launched)
+        launched.clear()
+        beat_path().write_text(json.dumps({"ts": now - 5, "state": "watching"}), encoding="utf-8")
+        go2, _ = run_watchdog(popen=lambda cmd, **k: launched.append(cmd), now=now)
+        pole("50 [1.9.5 I23] watchdog over a live Sentinel launches nothing", not go2 and not launched)
+    finally:
+        _BEAT.clear(); _BEAT.update(keep5)
+        if keep_lad5 is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = keep_lad5
+        shutil.rmtree(tmp5, ignore_errors=True)
+    # ---- [1.10] auto update + easy settings, in a temp folder
+    global CFG
+    keep_cfg, tmp6 = CFG, Path(tempfile.mkdtemp(prefix="sent110_"))
+    try:
+        CFG = tmp6 / "app" / "data" / "sentinel.json"
+        c6 = {"panel_mode": "glass"}
+        save_setting(c6, "panel_mode", "glass")
+        save_setting(c6, "auto_update", False)
+        d6 = json.loads(CFG.read_text(encoding="utf-8"))
+        pole("51 [1.10] one-click setting saved and the user's other choices kept",
+             d6.get("auto_update") is False and d6.get("panel_mode") == "glass", d6)
+        calls = []
+        st = auto_update_round(c6, check=lambda **k: calls.append(1) or "staged:9")
+        pole("52 [1.10] auto update OFF = no check at all", st == "off" and not calls, (st, calls))
+        c6["auto_update"] = True
+        lg = tmp6 / "ul.txt"
+        st1 = auto_update_round(c6, check=lambda notify, apply: (notify("up to date"), "current")[1], log=lg)
+        st2 = auto_update_round(c6, check=lambda notify, apply: (notify("staged v9"), "staged:9")[1], log=lg)
+        txt = lg.read_text(encoding="utf-8") if lg.exists() else ""
+        pole("53 [1.10] auto update ON: quiet when nothing new, logs a staged update",
+             st1 == "current" and st2 == "staged:9" and "up to date" not in txt and "staged v9" in txt, txt)
+        def _boom(**k):
+            raise RuntimeError("net down")
+        pole("54 [1.10] a failing check never crashes Sentinel", auto_update_round(c6, check=_boom, log=lg) == "error")
+    finally:
+        CFG = keep_cfg
+        shutil.rmtree(tmp6, ignore_errors=True)
+    pole("20 [v470t BEAT] the poles never opened a .env or a private-named file", not opened, opened)
+    print("\n%d/%d poles" % (n[0] - len(fails), n[0]))
+    print("%d poles, %d failed" % (n[0], len(fails)))
+    return not fails
 
 
 if __name__ == "__main__":
