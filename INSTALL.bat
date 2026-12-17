@@ -1,6 +1,7 @@
 @echo off
 REM ============================================================
 REM   SENTINEL - setup. Double-click ONCE. That's all.
+REM   v4 (Dec 17 2026): Sentinel brings its OWN private Python (from our GitHub release, fingerprint pinned).
 REM   v3.3 (Sentinel 1.12.2, Dec 15 2026): ONE Yes/No box lists what gets installed, then no more questions.
 REM   v3.2: one run, updates ON, pinned pieces, starts itself;
 REM   every step checked and written to a log (v3 said ALL SET once without having copied anything).
@@ -13,7 +14,7 @@ color 0A
 set "DEST=%LOCALAPPDATA%\Sentinel"
 set "BEAT=%LOCALAPPDATA%\Lkey\Sentinel\heartbeat.json"
 set "LOG=%TEMP%\Sentinel_install_log.txt"
-> "%LOG%" echo Sentinel setup log %DATE% %TIME% user=%USERNAME% from=%~dp0 cwd=%CD% dest=%DEST%
+>> "%LOG%" echo. & >> "%LOG%" echo Sentinel setup log %DATE% %TIME% user=%USERNAME% from=%~dp0 cwd=%CD% dest=%DEST%
 set /p SRCVER=<"%~dp0VERSION"
 >>"%LOG%" echo source VERSION=%SRCVER%
 echo.
@@ -30,30 +31,54 @@ REM  v3.2: asks Windows whether Sentinel's own single-copy lock is held (the hea
 REM  so v3.1's 15 s heartbeat test missed a running copy on Dec 15 10:35 and the new one stepped aside)
 powershell -NoProfile -Command "$m=$null; if([System.Threading.Mutex]::TryOpenExisting('Lkey.Sentinel.SingleInstance',[ref]$m)){$m.Dispose(); exit 1}else{exit 0}" >nul 2>nul
 if errorlevel 1 goto :isrunning
->>"%LOG%" echo no Sentinel running
+>>"%LOG%" echo %TIME% no Sentinel running
 
-REM ---------- 1. find Python 3.12, 3.13 or 3.14 (the pieces are made for these) ----------
-call :findpy
-set "NEEDPY=0"
-if not defined PY set "NEEDPY=1"
+REM ---------- 1. Sentinel's OWN private Python (v4): one signed-off file from our GitHub release ----------
+REM  No separate Python install, no winget, no website. The file must match the fingerprint pinned here,
+REM  or it is thrown away and nothing is used. Downloaded with Windows' own curl (a shielded PC blocks PowerShell).
+set "PYURL=https://github.com/Rouxster-Enterprise/Sentinel/releases/download/sentinel-python-3.12.16/SentinelPython-win64.zip"
+set "PYSHA=e9c656fc2e7f37e232df564b70c88333a2be049bdc62887d7e45d9601600127a"
+set "PRIVATE=0"
+set "PY="
+if exist "%DEST%\python\pythonw.exe" if exist "%DEST%\python\.sha_%PYSHA%" (
+    set "PY=%DEST%\python\python.exe"
+    set "PRIVATE=1"
+)
 
 REM ---------- the one question, like any professional installer: what will be added, Yes or No ----------
-powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; $l=@('Sentinel will install for this Windows user only (no admin needed):','',' - Sentinel itself (small).'); if($env:NEEDPY -eq '1'){$l+=' - Python 3.12, the free program Sentinel runs on (installed by Windows from the Python Software Foundation; licence: python.org/psf/license).'}; $l+=' - A few small free helper parts it needs (psutil, pystray, pillow, nvidia-ml-py, cryptography, pywin32), each checked against its fingerprint.'; $l+=''; $l+='Sentinel then starts, and starts again by itself when you sign in.'; $l+=''; $l+='By clicking Yes you agree to install these, including their free licences. Install now?'; $r=[System.Windows.MessageBox]::Show(($l -join [Environment]::NewLine),'Sentinel Setup','YesNo','Question'); if($r -eq 'Yes'){exit 0}else{exit 1}"
+powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; $l=@('Sentinel will install for this Windows user only (no admin needed):','',' - Sentinel itself (small).'); if($env:PRIVATE -ne '1'){$l+=' - Sentinel''s own private copy of Python with its helper parts (a 59 MB download from Rouxster Enterprise''s GitHub, checked by its fingerprint). It lives inside Sentinel''s folder; nothing else on this PC changes. Python''s free licence is included.'}; $l+=''; $l+='Sentinel then starts, and starts again by itself when you sign in.'; $l+=''; $l+='By clicking Yes you agree to install these, including their free licences. Install now?'; $r=[System.Windows.MessageBox]::Show(($l -join [Environment]::NewLine),'Sentinel Setup','YesNo','Question'); if($r -eq 'Yes'){exit 0}else{exit 1}"
 if errorlevel 1 goto :declined
->>"%LOG%" echo user said Yes (needs Python: %NEEDPY%)
+>>"%LOG%" echo %TIME% user said Yes (private Python already here: %PRIVATE%)
+if "%PRIVATE%"=="1" goto :havepy
 
-if defined PY goto :havepy
-echo    [1/5] Getting Python (the free program Sentinel runs on)...
-where winget >nul 2>nul
-if errorlevel 1 goto :nowinget
-REM  she already said Yes in the box above, so Windows is not asked to stop and ask again
-winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements >>"%LOG%" 2>&1
-call :findpy
-if defined PY goto :havepy
-goto :nowinget
+echo    [1/5] Getting Sentinel's private Python (59 MB, checked)...
+if not exist "%DEST%" mkdir "%DEST%"
+set "PYZIP=%TEMP%\SentinelPython-win64.zip"
+if exist "%PYZIP%" del /q "%PYZIP%" >nul 2>&1
+"%SystemRoot%\System32\curl.exe" -L --fail --silent --show-error --retry 2 -o "%PYZIP%" "%PYURL%" >>"%LOG%" 2>&1
+if not exist "%PYZIP%" goto :pydownfail
+for /f %%H in ('powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath $env:PYZIP).Hash.ToLower()"') do set "GOTSHA=%%H"
+>>"%LOG%" echo private Python download sha256=%GOTSHA%
+if /i not "%GOTSHA%"=="%PYSHA%" goto :pyshafail
+if exist "%DEST%\_pynew" rmdir /s /q "%DEST%\_pynew"
+mkdir "%DEST%\_pynew"
+"%SystemRoot%\System32\tar.exe" -xf "%PYZIP%" -C "%DEST%\_pynew" >>"%LOG%" 2>&1
+if not exist "%DEST%\_pynew\python\pythonw.exe" goto :pyunpackfail
+if exist "%DEST%\python.old" rmdir /s /q "%DEST%\python.old"
+if exist "%DEST%\python" ren "%DEST%\python" python.old
+REM  if the old folder could not be moved aside, stop (move would otherwise nest the new one inside it)
+if exist "%DEST%\python" goto :pyunpackfail
+move "%DEST%\_pynew\python" "%DEST%\python" >>"%LOG%" 2>&1
+rmdir /s /q "%DEST%\_pynew" >nul 2>&1
+del /q "%PYZIP%" >nul 2>&1
+> "%DEST%\python\.sha_%PYSHA%" echo %PYURL%
+if not exist "%DEST%\python\python.exe" goto :pyunpackfail
+set "PY=%DEST%\python\python.exe"
+set "PRIVATE=1"
+>>"%LOG%" echo private Python unpacked and checked
 
 :havepy
-echo    [1/5] Python found: %PY%
+echo    [1/5] Python ready: %PY%
 
 REM ---------- 2. copy Sentinel to its own folder ----------
 echo    [2/5] Copying Sentinel to %DEST% ...
@@ -73,13 +98,10 @@ fc /b "%~dp0INSTALL.bat" "%DEST%\INSTALL.bat" >nul 2>&1 || goto :copyfail
 REM  INSTALL.bat inside the folder marks it as THE installed copy: only that copy sets "start when I sign in"
 
 REM ---------- 3. the pieces it needs, each checked against its fingerprint ----------
-echo    [3/5] Adding the small pieces it needs (checked, this user only)...
-"%PY%" -m pip --version >nul 2>nul
-if errorlevel 1 "%PY%" -m ensurepip --user >nul 2>nul
-"%PY%" -m pip install --user --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r "%~dp0requirements-lock.txt" >>"%LOG%" 2>&1
-if errorlevel 1 "%PY%" -m pip install --user --disable-pip-version-check --require-hashes --only-binary=:all: -r "%~dp0requirements-lock.txt"
+echo    [3/5] Checking the pieces Sentinel needs...
+REM  v4: the pieces come already inside the private Python (built and checked against requirements-lock.txt)
 REM  honesty gate: nothing says ALL SET unless every piece really loads (cryptography = safe updates ON)
-"%PY%" -c "import psutil, pystray, PIL, pynvml, cryptography" >>"%LOG%" 2>&1
+"%PY%" -s -c "import psutil, pystray, PIL, pynvml, cryptography, tkinter" >>"%LOG%" 2>&1
 if errorlevel 1 goto :pipfail
 >>"%LOG%" echo pieces load with %PY%
 
@@ -102,7 +124,7 @@ start "" "%PYW%" "%DEST%\lkey_sentinel.py" --tray
 REM  ALL SET only when a heartbeat newer than this start says the NEW version is watching
 powershell -NoProfile -Command "$p=$env:LOCALAPPDATA+'\Lkey\Sentinel\heartbeat.json'; $t=(Get-Date).AddSeconds(-5); for($i=0;$i -lt 45;$i++){ if((Test-Path $p) -and ((Get-Item $p).LastWriteTime -gt $t)){ $b=Get-Content $p -Raw | ConvertFrom-Json; if($b.version -eq '%SRCVER%'){exit 0} }; Start-Sleep 1 }; exit 1" >>"%LOG%" 2>&1
 if errorlevel 1 goto :notstarted
->>"%LOG%" echo heartbeat fresh, version %SRCVER%: ALL SET
+>>"%LOG%" echo %TIME% heartbeat fresh, version %SRCVER%: ALL SET
 call :keeplog
 
 echo.
@@ -120,12 +142,32 @@ pause
 exit /b 0
 
 REM ================= helpers and plain-words problems =================
-:findpy
-set "PY="
-for %%V in (312 313 314) do if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
-if defined PY goto :eof
-for %%V in (312 313 314) do if exist "%ProgramFiles%\Python%%V\python.exe" set "PY=%ProgramFiles%\Python%%V\python.exe"
-goto :eof
+:pydownfail
+>>"%LOG%" echo FAILED: private Python download
+call :keeplog
+color 0C
+echo    [!] Sentinel's private Python could not be downloaded. Check the internet
+echo        connection, then run this setup again. Nothing was changed.
+pause
+exit /b 1
+
+:pyshafail
+>>"%LOG%" echo FAILED: private Python fingerprint mismatch (got %GOTSHA%)
+del /q "%PYZIP%" >nul 2>&1
+call :keeplog
+color 0C
+echo    [!] The downloaded Python did not match its fingerprint, so it was thrown away.
+echo        Nothing was installed. Photograph this window for Jamie.
+pause
+exit /b 1
+
+:pyunpackfail
+>>"%LOG%" echo FAILED: private Python unpack
+call :keeplog
+color 0C
+echo    [!] Sentinel's private Python could not be unpacked. Photograph this window for Jamie.
+pause
+exit /b 1
 
 :declined
 >>"%LOG%" echo user said No: nothing installed
@@ -135,6 +177,7 @@ pause
 exit /b 0
 
 :isrunning
+>>"%LOG%" echo %TIME% Sentinel was running: asked to quit it first
 color 0E
 echo    Sentinel is running right now. Please close it first:
 echo      right-click the Sentinel dot near the clock, then Quit.
@@ -142,27 +185,6 @@ echo    Then press any key here and setup carries on.
 pause >nul
 color 0A
 goto :checkrunning
-
-:nowinget
-color 0E
-echo.
-echo    Python could not be added automatically on this PC.
-echo    Your web browser will open the Python download page:
-echo      1. Find "Python 3.13" and click "Windows installer (64-bit)".
-echo      2. Open the file it downloads.
-echo      3. Tick "Add python.exe to PATH", then click "Install Now".
-echo    When it says "Setup was successful", come back here
-echo    and press any key. Setup carries on by itself.
-start "" "https://www.python.org/downloads/windows/"
-pause >nul
-color 0A
-call :findpy
-if defined PY goto :havepy
-color 0C
-echo    [!] Still no Python 3.12 or newer found. Photograph this
-echo        window and send it to Jamie. Nothing was changed.
-pause
-exit /b 1
 
 :copyfail
 >>"%LOG%" echo FAILED at copy
@@ -178,9 +200,8 @@ exit /b 1
 >>"%LOG%" echo FAILED at pieces
 call :keeplog
 color 0C
-echo    [!] The pieces Sentinel needs did not install. Usual causes: no
-echo        internet, or an antivirus block. Nothing unverified was installed
-echo        and nothing is broken: fix the connection and run this again.
+echo    [!] Sentinel's private Python is missing a piece. Nothing is broken.
+echo        Run this setup again; if it still fails, photograph this window for Jamie.
 pause
 exit /b 1
 

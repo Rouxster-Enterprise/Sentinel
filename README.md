@@ -33,7 +33,7 @@ Sentinel sits quietly by your clock. When your PC gets too hot or runs low on me
 1. **Get Sentinel.** On this page, click the green **Code** button, then **Download ZIP**. Right-click the ZIP and choose **Extract All**.
 2. **Install.** Open the extracted folder and double-click **`INSTALL.bat`**.
    - If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway** (it does this for any new file from the internet).
-   - Setup shows **one box** listing exactly what it will install (Sentinel, its small helper parts, and Python if your PC doesn't have it yet). Click **Yes** and it does the rest. Click **No** and nothing is installed.
+   - Setup shows **one box** listing exactly what it will install: Sentinel, and its own private copy of Python with its helper parts (a 59 MB download from our GitHub, checked by its fingerprint; it lives inside Sentinel's folder and changes nothing else on your PC). Click **Yes** and it does the rest. Click **No** and nothing is installed.
 3. **That's it.** Setup starts Sentinel for you and only says **ALL SET** once it is really watching. A Sentinel dot sits by your clock, it starts by itself when you sign in, and safe updates are on.
 
 Sentinel installs into your own user folder (`%LOCALAPPDATA%\Sentinel`). No admin rights are needed, and nothing is installed for other people on the PC. A **Sentinel** icon on the desktop starts it again if you ever quit it.
