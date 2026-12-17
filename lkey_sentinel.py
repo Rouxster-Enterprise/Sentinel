@@ -192,7 +192,7 @@ def save_setting(cfg, key, value):
         return False
 
 
-_QUIET_UPDATE = ("current", "offline", "no_release", "no_key")
+_QUIET_UPDATE = ("current", "offline", "no_release", "no_key", "busy")
 
 
 def auto_update_round(cfg, check=None, log=None):
@@ -204,8 +204,11 @@ def auto_update_round(cfg, check=None, log=None):
     msgs = []
     try:
         if check is None:
-            from sentinel_updater import check_for_updates as check
-        status = str(check(notify=msgs.append, apply=True))
+            import sentinel_updater as _su
+            check = _su.check_for_updates
+            if hasattr(_su, "_log"):          # [1.12.1] updater 2.1+ logs every line itself
+                msgs = None
+        status = str(check(notify=(msgs.append if msgs is not None else (lambda m: None)), apply=True))
     except Exception as e:
         status, msgs = "error", [f"Auto update check failed: {e}"]
     if status not in _QUIET_UPDATE and msgs:
@@ -1959,12 +1962,26 @@ def current_choice(cfg, table, key, default):
     return n if n in table else default
 
 
+def _own_startup(name, cmd=""):
+    """[1.12.2] True only for Sentinel's own start-up entries or shortcuts."""
+    n, v = str(name).strip().lower(), str(cmd).lower().replace("/", "\\")
+    rn = "lkey sentinel"
+    if n.endswith(".lnk"):
+        n = n[:-4]
+        if n == "sentinel" or n == "start_sentinel":
+            return True
+    return (n == rn or n.startswith(rn + " ")
+            or "\\lkey_sentinel.py" in v or v.startswith("lkey_sentinel.py") or '"lkey_sentinel.py' in v
+            or " lkey_sentinel.py" in v or "start_sentinel.bat" in v)
+
+
 def startup_duplicate(items, appdata="", programdata=""):
     """[1.12] Read Windows' own startup list (Win32_StartupCommand: Name, Command, Location). If
     Sentinel is listed 2+ times, return the ONE entry to set aside, easiest first:
     a shortcut in the user's Startup folder, then the user's Run key, then the all-users places
     (those need Windows to ask Yes). Returns dict(kind, name, path, location) or None."""
-    sent = [i for i in (items or []) if "sentinel" in (str(i.get("Name", "")) + str(i.get("Command", ""))).lower()]
+    # [1.12.2] only Sentinel's own entries (the word "sentinel" in someone else's path is not ours)
+    sent = [i for i in (items or []) if _own_startup(i.get("Name", ""), i.get("Command", ""))]
     if len(sent) < 2:
         return None
     sub = ("Microsoft", "Windows", "Start Menu", "Programs", "Startup")
@@ -2126,11 +2143,16 @@ def plan_one_start(want, hkcu_run, hklm_run, startup_files, cmd):
     folder. Returns a list of steps: ("set_run", name, cmd) / ("del_run", name) / ("move_lnk", file).
     Rule: exactly one way in. All-users entries (HKLM) can't be changed without Windows' Yes, so
     when one exists it counts as the one, and Sentinel adds nothing of its own."""
-    is_s = lambda t: "sentinel" in str(t).lower()
+    # [1.12.2] ONLY Sentinel's own entries. 1.12.1 matched the word "sentinel" anywhere, so on Dec 15 it
+    # removed OneDrive's start-up entry in a Windows account named "SentinelTest" (its path held the
+    # name), and it would remove other products named Sentinel (SentinelOne). Now: our entry name, or a
+    # command that runs lkey_sentinel.py / START_SENTINEL.bat; shortcuts named Lkey Sentinel or Sentinel.
+    own_entry = lambda n, v: not str(n).lower().endswith(".lnk") and _own_startup(n, v)
+    own_lnk = lambda f: str(f).strip().lower().endswith(".lnk") and _own_startup(f)
     steps = []
-    lm = [n for n, v in hklm_run.items() if is_s(n) or is_s(v)]
-    cu = [n for n, v in hkcu_run.items() if is_s(n) or is_s(v)]
-    lnks = [f for f in startup_files if is_s(f)]
+    lm = [n for n, v in hklm_run.items() if own_entry(n, v)]
+    cu = [n for n, v in hkcu_run.items() if own_entry(n, v)]
+    lnks = [f for f in startup_files if own_lnk(f)]
     for f in lnks:                                   # shortcuts are never the kept one
         steps.append(("move_lnk", f))
     keep_cu = want and not lm
@@ -2521,6 +2543,55 @@ def _poke_path():
         return Path(__file__).resolve().parent / ".sentinel_poke"
 
 
+def _other_sentinel_running():
+    """[1.12.1] True if a Sentinel already owns the single-instance mutex. Only LOOKS
+    (OpenMutexW), never creates it, so this start can still take it later."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        _k32 = ctypes.windll.kernel32
+        h = _k32.OpenMutexW(0x00100000, False, "Lkey.Sentinel.SingleInstance")   # SYNCHRONIZE
+        if h:
+            _k32.CloseHandle(h)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _apply_staged_on_start(popen=None):
+    """[1.12.1 AUDIT] True = an update was applied and a fresh Sentinel was started
+    from the new files; this process should exit. False = carry on as usual."""
+    try:
+        if not (ROOT / "update_staged").exists():
+            return False
+        if _other_sentinel_running():
+            life_log("update_wait", why="another Sentinel is running; the staged update applies at its next start")
+            return False
+        from sentinel_updater import apply_staged_update
+
+        def _say(m):
+            life_log("update", msg=m)
+            try:
+                print(m)
+            except Exception:  # noqa: BLE001 -- pythonw: no console
+                pass
+        if not apply_staged_update(notify=_say):
+            return False
+        if "--no-relaunch" in sys.argv:
+            return False
+        import subprocess
+        cmd = [sys.executable, str(Path(__file__).resolve())] + [a for a in sys.argv[1:] if a != "--new"]
+        (popen or subprocess.Popen)(cmd, cwd=str(ROOT), close_fds=True,
+                                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        life_log("update_restart", argv=" ".join(cmd[2:]))
+        return True
+    except Exception as e:  # noqa: BLE001
+        life_log("update_error", error=e)
+        return False
+
+
 def _single_instance_guard():
     """True = we are the first Sentinel, carry on. False = one is already
     watching; we poked it to show its Panel and should exit quietly.
@@ -2548,13 +2619,12 @@ def _single_instance_guard():
 def main():
     if "--selftest" in sys.argv:          # [v470t BEAT] the offline poles: no Windows, no Telegram, no .env
         sys.exit(0 if selftest() else 1)
-    # apply any verified update that was staged on a previous run (safe: nothing
-    # is running from the file yet). Never blocks startup if it fails.
-    try:
-        from sentinel_updater import apply_staged_update
-        apply_staged_update(notify=lambda m: print(m))
-    except Exception:
-        pass
+    # [1.12.1 AUDIT Dec 14] apply a staged update only on a real start, only when no other
+    # Sentinel is running, write the result to life.log (pythonw has no console), then
+    # start again so the NEW code runs. Never blocks startup if it fails.
+    if not any(f in sys.argv for f in ("--once", "--explain", "--doctor", "--watchdog")):
+        if _apply_staged_on_start():
+            return
     cfg = load_cfg()
     if "--once" in sys.argv:
         s = sample()
@@ -3063,6 +3133,19 @@ def selftest():
              plan_one_start(False, {"Lkey Sentinel": "NEW", "Steam": "s"}, {}, [], "NEW") == [("del_run", "Lkey Sentinel")])
         pole("71 [1.12 ONE START] an all-users entry counts as the one: nothing added on top",
              plan_one_start(True, {}, {"Lkey Sentinel": "x"}, [], "NEW") == [])
+        _od = {"OneDrive": '"C:\\Users\\SentinelTest\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe" /background',
+               "SentinelOne Agent": "C:\\Program Files\\SentinelOne\\agent.exe", "Lkey Sentinel": "NEW"}
+        pole("72b [1.12.2 ONE START] other programs are never touched, even with 'sentinel' in their path or name",
+             plan_one_start(True, _od, {"SentinelOne": "x"}, ["SentinelOne Tray.lnk", "OneDrive.lnk"], "NEW") == [], 
+             plan_one_start(True, _od, {"SentinelOne": "x"}, ["SentinelOne Tray.lnk", "OneDrive.lnk"], "NEW"))
+        pole("72c [1.12.2 ONE START] its own old entries are still found by their command, under any name",
+             plan_one_start(True, {"Guard": '"C:\\x\\pythonw.exe" "C:\\K\\lkey_sentinel.py" --tray', "Lkey Sentinel": "NEW"}, {},
+                            ["Sentinel.lnk"], "NEW") == [("move_lnk", "Sentinel.lnk"), ("del_run", "Guard")])
+        _items = [{"Name": "OneDrive", "Command": "C:\\Users\\SentinelTest\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe", "Location": "HKU\\S-1"},
+                  {"Name": "SentinelOne", "Command": "agent.exe", "Location": "HKLM\\Run"},
+                  {"Name": "Lkey Sentinel", "Command": "pythonw lkey_sentinel.py --tray", "Location": "HKU\\S-1"}]
+        pole("72d [1.12.2] the duplicate check counts only Sentinel's own entries", startup_duplicate(_items, "A", "P") is None,
+             startup_duplicate(_items, "A", "P"))
         pole("72 [1.12 ONE START] a test or release copy never touches login",
              _is_installed_copy() is False)
         pole("67 [1.12] every repair explains itself and names a real Windows command",

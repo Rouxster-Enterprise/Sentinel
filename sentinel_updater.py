@@ -17,6 +17,14 @@ release key signed:
   * Fails closed: no release key installed, no 'cryptography' package, a bad
     signature or a size hit = no update, a plain line, the current version runs.
   * The old version is backed up; nothing is deleted.
+  v2.1 (Dec 14 2026, cold audit AUDIT_sentinel_updater_2026-12-14.md):
+  * Every message also lands in app/data/update_log.txt (start-up runs under
+    pythonw, where print goes nowhere).
+  * A failed swap is fully undone (files the release added are removed too)
+    and the undo is re-checked; a failed undo is said as FAILED.
+  * One update at a time: a thread lock plus a lock file for other processes.
+  * The address check parses the URL (no user@host tricks); downloads have a
+    total time limit, not just a per-read one.
 
 Usage (unchanged from v1):
     from sentinel_updater import check_for_updates, apply_staged_update
@@ -29,12 +37,16 @@ import json
 import os
 import re
 import shutil
+import tempfile
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-UPDATER_VERSION = "2.0"
+UPDATER_VERSION = "2.1"
 
 # --- CONFIG: the PUBLIC source this pulls from (read-only, no auth needed) ---
 RAW_BASE = "https://raw.githubusercontent.com/Rouxster-Enterprise/Lkey-Sentinel/main"
@@ -46,16 +58,90 @@ SIG_NAME = MANIFEST_NAME + ".minisig"
 PRODUCT = "sentinel"
 
 # Only these files may ever be written by an update (no paths, no surprises).
-ALLOWED_FILES = ("lkey_sentinel.py", "sentinel_fixes.py", "sentinel_updater.py")
+# [1.12.1] sentinel_checkup.py added now (staircase step 1, RELEASE_TRUST.md "Adding a new file"): an older
+# updater refuses any manifest naming a file outside ITS list, so the first release that names a new file
+# must come AFTER a release that ships an updater allowing it. 1.12.1 ships this updater; 1.13 may then name it.
+ALLOWED_FILES = ("lkey_sentinel.py", "sentinel_fixes.py", "sentinel_updater.py", "sentinel_checkup.py")
 MANIFEST_CAP = 64 * 1024        # bytes
 SIG_CAP = 4 * 1024
 FILE_CAP = 2 * 1024 * 1024      # no single Sentinel file is near 2 MB
+TOTAL_TIMEOUT = 120             # seconds for one whole download (a slow drip is cut off)
+LOG_CAP = 200_000               # bytes, then one rotation
+LOCK_STALE = 15 * 60            # a lock file older than this is from a dead process
 
 HERE = Path(__file__).resolve().parent
 LOCAL_VERSION_FILE = HERE / "VERSION"
 PUBKEY_FILE = HERE / "sentinel_release_key.pub"      # minisign public key file
 STATE_FILE = HERE / "app" / "data" / "update_state.json"
 STAGE_DIR = HERE / "update_staged"                   # applied on next start
+LOG_FILE = HERE / "app" / "data" / "update_log.txt"
+LOCK_FILE = HERE / "update.lock"
+_THREAD_LOCK = threading.Lock()
+
+
+def _log(msg):
+    """Append one line to the update log. Never raises."""
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_CAP:
+            os.replace(LOG_FILE, LOG_FILE.with_name(LOG_FILE.name + ".1"))
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} pid={os.getpid()} {str(msg).replace(chr(10), ' | ')}\n")
+    except Exception:
+        pass
+
+
+def _logged(notify):
+    def _n(msg):
+        _log(msg)
+        try:
+            if notify:
+                notify(msg)
+        except Exception:
+            pass
+    return _n
+
+
+class _UpdateLock:
+    """One update job at a time, across threads AND processes. Fails closed:
+    if the lock can't be taken, the job is skipped (tried again next time)."""
+    def __init__(self):
+        self.held = False
+        self._thread = False
+
+    def __enter__(self):
+        if not _THREAD_LOCK.acquire(blocking=False):
+            return self
+        self._thread = True
+        for _ in range(2):
+            try:
+                fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w") as f:
+                    f.write(f"{os.getpid()} {time.time():.0f}\n")
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - LOCK_FILE.stat().st_mtime > LOCK_STALE:
+                        LOCK_FILE.unlink()      # left by a process that died mid-job
+                        continue
+                except Exception:
+                    pass
+                break
+            except Exception:
+                break
+        return self
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                LOCK_FILE.unlink()
+            except Exception:
+                pass
+        if self._thread:
+            _THREAD_LOCK.release()
+        return False
 
 
 # ---------------------------------------------------------------- helpers
@@ -94,15 +180,44 @@ def _write_state(state):
         return False
 
 
-def _fetch_bytes(url, cap, timeout=10):
-    """Fetch at most `cap` bytes. Returns (bytes, None) or (None, reason)."""
-    low = url.lower()
-    if not (low.startswith("https://") or low.startswith("http://127.0.0.1:") or low.startswith("http://localhost:")):
+def _url_ok(url):
+    """https to any host, or plain http only to this PC's own test server.
+    Parsed, not prefix-matched: 'http://127.0.0.1:80@evil.example/' is refused. [PG1, audit Dec 14]"""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").lower()
+        if not host or u.username is not None or u.password is not None or "@" in u.netloc:
+            return False
+        if any(c in url for c in "\r\n\t \\"):
+            return False
+        if u.scheme == "https":
+            return True
+        return u.scheme == "http" and host in ("127.0.0.1", "localhost")
+    except Exception:
+        return False
+
+
+def _fetch_bytes(url, cap, timeout=10, total=None):
+    """Fetch at most `cap` bytes within `total` seconds. Returns (bytes, None) or (None, reason)."""
+    if not _url_ok(url):
         return None, "update address must be https (or this PC's own test server)"   # [PG1] no file:// etc. (Bandit B310)
+    deadline = time.monotonic() + (TOTAL_TIMEOUT if total is None else total)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Updater/" + UPDATER_VERSION})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read(cap + 1)
+            if not _url_ok(r.geturl()):           # a redirect may not leave https
+                return None, "update address must be https (or this PC's own test server)"
+            chunks, got = [], 0
+            while got <= cap:
+                if time.monotonic() > deadline:
+                    return None, "download too slow (gave up)"
+                want = min(65536, cap + 1 - got)
+                part = r.read1(want) if hasattr(r, "read1") else r.read(want)   # read1: returns what has arrived, so the deadline is checked
+                if not part:
+                    break
+                chunks.append(part)
+                got += len(part)
+            data = b"".join(chunks)
         if len(data) > cap:
             return None, "download bigger than its limit"
         return data, None
@@ -212,6 +327,15 @@ def _check_file(name, data, m):
 # ------------------------------------------------------------- public API
 def check_for_updates(notify=print, apply=True):
     """Check the public repo for a newer SIGNED release; stage it if apply."""
+    notify = _logged(notify)
+    with _UpdateLock() as lk:
+        if not lk.held:
+            notify("An update check is already running; skipped this one.")
+            return "busy"
+        return _check_for_updates(notify, apply)
+
+
+def _check_for_updates(notify, apply):
     local_v = _read_local_version()
     if not PUBKEY_FILE.exists():
         notify("Update check off: the release key isn't installed on this PC yet.")
@@ -250,11 +374,14 @@ def check_for_updates(notify=print, apply=True):
     for name in m["files"]:
         data, why = _fetch_bytes(f"{RAW_BASE}/{name}", m["files"][name]["size"])
         if data is None:
-            if why != "offline":      # bigger than its signed size = tampered, not a hiccup
-                notify(f"Update REFUSED for safety: {name} is {why}. Keeping v{local_v}.")
-                return f"rejected:{name} {why}"
-            notify("Couldn't download the update; will try again next time.")
-            return "download_failed"
+            if why == "offline":
+                notify("Couldn't download the update; will try again next time.")
+                return "download_failed"
+            if "HTTP" in why:          # the server lacks a listed file: half-published, not tampered
+                notify(f"The release on the server is incomplete ({why}); will try again later. Keeping v{local_v}.")
+                return f"incomplete:{name}"
+            notify(f"Update REFUSED for safety: {name}: {why}. Keeping v{local_v}.")
+            return f"rejected:{name} {why}"
         try:
             _check_file(name, data, m)
         except VerifyError as e:
@@ -262,11 +389,12 @@ def check_for_updates(notify=print, apply=True):
             return f"rejected:{e}"
         blobs[name] = data
 
+    tmpdir = None
     try:
-        tmpdir = HERE / "update_staging.tmp"
-        if tmpdir.exists():
-            shutil.rmtree(tmpdir)
-        tmpdir.mkdir()
+        for old in HERE.glob("update_staging*"):        # leftovers of a crashed run (v2.0 used .tmp)
+            if old.is_dir():
+                shutil.rmtree(old, ignore_errors=True)
+        tmpdir = Path(tempfile.mkdtemp(prefix="update_staging_", dir=str(HERE)))
         for name, data in blobs.items():
             (tmpdir / name).write_bytes(data)
         (tmpdir / MANIFEST_NAME).write_bytes(mbytes)
@@ -275,22 +403,53 @@ def check_for_updates(notify=print, apply=True):
             shutil.rmtree(STAGE_DIR)
         os.replace(tmpdir, STAGE_DIR)
     except Exception as e:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         notify(f"Staging failed ({e}); current version untouched.")
         return "stage_failed"
 
-    state.update(highest=ver, highest_manifest_sha256=hashlib.sha256(mbytes).hexdigest(),
-                 verified_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    if not _write_state(state):
-        notify("Note: couldn't save the update memory file (app/data/update_state.json); "
-               "the update is still signed and staged, but replay protection is weaker until it can be saved.")
+    _raise_floor(ver, mbytes, notify)
     notify(f"Update v{ver} downloaded and its signature verified. It applies the next "
            "time Sentinel starts (this version keeps running until then).")
     return f"staged:{ver}"
 
 
+def _raise_floor(ver, mbytes, notify=None):
+    """Remember the highest verified release (replay floor). Never lowers it."""
+    state = _read_state()
+    if parse_version(state.get("highest", "0.0.0")) > parse_version(ver):
+        return True
+    state.update(highest=ver, highest_manifest_sha256=hashlib.sha256(mbytes).hexdigest(),
+                 verified_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if _write_state(state):
+        return True
+    if notify:
+        notify("Note: couldn't save the update memory file (app/data/update_state.json); "
+               "the update is still signed and staged, but replay protection is weaker until it can be saved.")
+    return False
+
+
+def _sha(path):
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except Exception:
+        return None
+
+
 def apply_staged_update(notify=print):
     """At START-UP: re-verify the staged release against its signature, back up
     the current files, swap. Returns True if an update was applied."""
+    if not STAGE_DIR.exists():
+        return False
+    notify = _logged(notify)
+    with _UpdateLock() as lk:
+        if not lk.held:
+            notify("Another update job holds the lock; the staged update waits for the next start.")
+            return False
+        return _apply_staged_update(notify)
+
+
+def _apply_staged_update(notify):
     if not STAGE_DIR.exists():
         return False
 
@@ -324,29 +483,59 @@ def apply_staged_update(notify=print):
     except Exception as e:
         return _discard(f"could not read it: {e}")
 
+    touched = list(blobs) + ["VERSION"]
+    existed = {n: _sha(HERE / n) for n in touched if (HERE / n).exists()}
+    bak = None
     try:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         bak = HERE / f"update_backup_{stamp}"
+        n = 1
+        while bak.exists():                       # two applies in one second never share a folder
+            bak = HERE / f"update_backup_{stamp}_{n}"; n += 1
         bak.mkdir()
-        for name in list(blobs) + ["VERSION"]:
-            if (HERE / name).exists():
-                shutil.copy2(HERE / name, bak / name)
+        for name in existed:
+            shutil.copy2(HERE / name, bak / name)
+            if _sha(bak / name) != existed[name]:
+                raise OSError(f"backup of {name} did not copy cleanly")
+    except Exception as e:
+        notify(f"Couldn't back up the current files ({e}); the staged update waits, nothing was changed.")
+        return False
+
+    try:
         for name, data in blobs.items():
             tmp = HERE / (name + ".new")
             tmp.write_bytes(data)
             os.replace(tmp, HERE / name)
-        LOCAL_VERSION_FILE.write_text(m["version"], encoding="utf-8")
-        shutil.rmtree(STAGE_DIR, ignore_errors=True)
-        notify(f"Update v{m['version']} applied (previous files backed up in {bak.name}).")
-        return True
+        vtmp = HERE / "VERSION.new"
+        vtmp.write_text(m["version"], encoding="utf-8")
+        os.replace(vtmp, LOCAL_VERSION_FILE)
     except Exception as e:
-        notify(f"Couldn't apply the staged update ({e}); restoring from backup.")
-        try:
-            for p in bak.iterdir():
-                shutil.copy2(p, HERE / p.name)
-        except Exception:
-            pass
+        bad = []
+        for name in touched:
+            try:
+                tmp = HERE / (name + ".new")
+                if tmp.exists():
+                    tmp.unlink()
+                if name in existed:
+                    shutil.copy2(bak / name, HERE / name)
+                    if _sha(HERE / name) != existed[name]:
+                        bad.append(name)
+                elif (HERE / name).exists():       # the release added it: remove so old code stays whole
+                    (HERE / name).unlink()
+            except Exception:
+                bad.append(name)
+        if bad:
+            notify(f"Couldn't apply the staged update ({e}) and the undo FAILED for: {', '.join(bad)}. "
+                   f"Copy them back by hand from {bak.name}.")
+        else:
+            notify(f"Couldn't apply the staged update ({e}); the old files were put back and checked "
+                   f"(backup {bak.name}). It will try again next start.")
         return False
+
+    shutil.rmtree(STAGE_DIR, ignore_errors=True)
+    _raise_floor(m["version"], mbytes)
+    notify(f"Update v{m['version']} applied (previous files backed up in {bak.name}).")
+    return True
 
 
 if __name__ == "__main__":

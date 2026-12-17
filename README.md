@@ -28,13 +28,15 @@ Sentinel sits quietly by your clock. When your PC gets too hot or runs low on me
 
 ---
 
-## How to start (about 5 minutes)
+## How to start (about 5 minutes, one double-click)
 
-1. **Get Python.** Download Python (3.10 or newer, 64-bit) from [python.org](https://www.python.org/downloads/windows/) and install it.
-   *Tip:* new Windows PCs have a fake "python" shortcut from the Microsoft Store. Turn it off in **Settings → Apps → Advanced app settings → App execution aliases**. If you forget, `INSTALL.bat` will tell you.
-2. **Get Sentinel.** On this page, click the green **Code** button, then **Download ZIP**. Unzip it anywhere.
-3. **Install.** Double-click **`INSTALL.bat`** once. It adds the few small parts Sentinel needs.
-4. **Start.** Double-click **`START_SENTINEL.bat`**. The Sentinel icon appears by your clock. That's it.
+1. **Get Sentinel.** On this page, click the green **Code** button, then **Download ZIP**. Right-click the ZIP and choose **Extract All**.
+2. **Install.** Open the extracted folder and double-click **`INSTALL.bat`**.
+   - If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway** (it does this for any new file from the internet).
+   - Setup shows **one box** listing exactly what it will install (Sentinel, its small helper parts, and Python if your PC doesn't have it yet). Click **Yes** and it does the rest. Click **No** and nothing is installed.
+3. **That's it.** Setup starts Sentinel for you and only says **ALL SET** once it is really watching. A Sentinel dot sits by your clock, it starts by itself when you sign in, and safe updates are on.
+
+Sentinel installs into your own user folder (`%LOCALAPPDATA%\Sentinel`). No admin rights are needed, and nothing is installed for other people on the PC. A **Sentinel** icon on the desktop starts it again if you ever quit it.
 
 **The menu** (right-click the Sentinel icon): what's happening now · Check for updates · Screenshot · Open screenshot folder · Free memory (safe) · Quit
 
@@ -42,7 +44,7 @@ Sentinel sits quietly by your clock. When your PC gets too hot or runs low on me
 
 ## Phone alerts (optional)
 
-Make a text file named `.env` in the Sentinel folder with these lines:
+Make a text file named `.env` in the Sentinel folder (`%LOCALAPPDATA%\Sentinel`: paste that into the File Explorer address bar) with these lines:
 
 ```ini
 TELEGRAM_BOT_TOKEN=your_bot_token
